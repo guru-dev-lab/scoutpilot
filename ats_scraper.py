@@ -100,7 +100,7 @@ class HostLimiter:
         self.base_rate = rate
         self.rate = rate
         self.burst = max(1.0, rate)
-        self.slow_until = 0.0
+        self._last_change = -1e9
         self._last_slowdown = -1e9
         self.slowdowns = 0
         self.tokens = self.burst
@@ -128,9 +128,12 @@ class HostLimiter:
                     if now < self.paused_until:
                         wait = self.paused_until - now
                     else:
-                        if self.rate < self.base_rate and now >= self.slow_until:
-                            self.rate, self.burst = self.base_rate, max(1.0, self.base_rate)
-                            logger.info(f"[HostLimiter] {self.host} back to {self.rate:g} req/s")
+                        if self.rate < self.base_rate and now - self._last_change >= RATE_STEP_SECONDS:
+                            self._last_change = now
+                            self.rate = min(self.base_rate, self.rate + RATE_STEP_UP)
+                            self.burst = max(1.0, self.rate)
+                            logger.info(f"[HostLimiter] {self.host} clean {RATE_STEP_SECONDS / 60:.0f} min: "
+                                        f"up to {self.rate:g} req/s")
                         self.tokens = min(self.burst, self.tokens + (now - self.last) * self.rate)
                         self.last = now
                         if self.tokens >= 1:
@@ -150,9 +153,12 @@ class HostLimiter:
         self.paused_until = max(self.paused_until, time.monotonic() + seconds)
 
     def on_rate_limited(self, seconds: float):
-        """A 429: pause the host, and halve our own rate for an hour (v2.61.0)
-        so a faster cadence can never turn into a refusal storm. One slowdown per
-        30s, so a burst of in-flight 429s counts once; floor a quarter of base."""
+        """A 429: pause the host and slow our own rate (v2.61.1). Live 17 Dec:
+        Greenhouse took 8/s cleanly and refused 11 boards in a burst at 12/s, so
+        the limit sits in between. Down to 75% on a refusal (one step per 30s,
+        so a burst of in-flight 429s counts once; floor a quarter of base), then
+        +1 req/s after every clean 10 minutes: the rate settles just under the
+        host's limit instead of swinging between too slow and too fast."""
         self.pause(seconds)
         now = time.monotonic()
         if now - _PROCESS_START < RATE_SLOWDOWN_GRACE:
@@ -161,12 +167,11 @@ class HostLimiter:
             return
         self._last_slowdown = now
         self.slowdowns += 1
-        self.rate = max(self.base_rate / 4, self.rate / 2)
+        self._last_change = now
+        self.rate = round(max(self.base_rate / 4, self.rate * RATE_STEP_DOWN), 2)
         self.burst = max(1.0, self.rate)
         self.tokens = min(self.tokens, self.burst)
-        self.slow_until = now + RATE_SLOWDOWN_SECONDS
-        logger.warning(f"[HostLimiter] {self.host} 429: down to {self.rate:g} req/s for "
-                       f"{RATE_SLOWDOWN_SECONDS // 60:.0f} min")
+        logger.warning(f"[HostLimiter] {self.host} 429: down to {self.rate:g} req/s")
 
 
 # requests/second and in-flight cap per host, shared across shards and lanes.
@@ -177,10 +182,12 @@ _HOST_LIMITS = {
     "api.lever.co": (6.0, 6),
     "api.ashbyhq.com": (10.0, 6),
 }
-RATE_SLOWDOWN_SECONDS = 3600.0
+RATE_STEP_DOWN = 0.75
+RATE_STEP_UP = 1.0
+RATE_STEP_SECONDS = 600.0
 RATE_SLOWDOWN_GAP = 30.0
 # The first round after a deploy is cold (no ETags, every board a full 200), and
-# v2.60.0 saw a few 429s there even at 8/s: pause + retry, but no hour-long slowdown.
+# v2.60.0 saw a few 429s there even at 8/s: pause + retry, but no rate step-down.
 RATE_SLOWDOWN_GRACE = 600.0
 _PROCESS_START = time.monotonic()
 _HOST_LIMITERS: dict = {}

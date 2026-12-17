@@ -83,20 +83,23 @@ async def slowdown():
     assert lim.rate == 12.0 and lim.slowdowns == 0, "no slowdown in the cold round after a deploy"
     a._PROCESS_START -= a.RATE_SLOWDOWN_GRACE
     lim.on_rate_limited(0.01)
-    assert lim.rate == 6.0 and lim.slowdowns == 1, "a 429 halves our own rate"
+    assert lim.rate == 9.0 and lim.slowdowns == 1, "a 429 slows to 75%"
     lim.on_rate_limited(0.01)
-    assert lim.rate == 6.0 and lim.slowdowns == 1, "in-flight 429s within 30s count once"
-    lim._last_slowdown -= a.RATE_SLOWDOWN_GAP
-    lim.on_rate_limited(0.01)
-    assert lim.rate == 3.0, "a second 429 later halves again"
-    lim._last_slowdown -= a.RATE_SLOWDOWN_GAP
-    lim.on_rate_limited(0.01)
+    assert lim.rate == 9.0 and lim.slowdowns == 1, "in-flight 429s within 30s count once"
+    for _ in range(10):
+        lim._last_slowdown -= a.RATE_SLOWDOWN_GAP
+        lim.on_rate_limited(0.01)
     assert lim.rate == 3.0, "floor is a quarter of the base rate"
-    assert lim.slow_until > time.monotonic() + 3000, "slow for an hour"
-    lim.slow_until = time.monotonic() - 1
     await asyncio.sleep(0.02)
     await lim.acquire(); lim.release()
-    assert lim.rate == 12.0, "back to base after the hour"
+    assert lim.rate == 3.0, "no step up before a clean 10 minutes"
+    lim._last_change -= a.RATE_STEP_SECONDS
+    await lim.acquire(); lim.release()
+    assert lim.rate == 4.0, "clean 10 minutes: +1 req/s"
+    for _ in range(20):
+        lim._last_change -= a.RATE_STEP_SECONDS
+        await lim.acquire(); lim.release()
+    assert lim.rate == 12.0, "never above base"
 
 
 asyncio.run(check())
