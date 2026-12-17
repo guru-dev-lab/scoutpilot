@@ -29,9 +29,10 @@ _AI_BAND_HIGH = 75
 # site and i dont like that.. its like easy apply".
 SIGNUP_WALL_SOURCES = ("himalayas", "himalayas_rss", "jobicy", "jobicy_rss")
 
-BUILD_VERSION = "2.59.0"
+BUILD_VERSION = "2.60.0"
 BUILD_DATE = "2026-12-17"
 RECENT_CHANGES = [
+    {"version": "2.60.0", "date": "2026-12-17", "status": "active", "change": "Greenhouse was refusing us: the v2.59.0 counters showed HTTP 429 on 24-41% of Greenhouse boards each round (four shards started together, ~32 requests in flight, ~2,600 in ten seconds), so a refused board waited for a later round: the 38-minute median. Now one limiter per API host is shared by every sweep (Greenhouse 8 requests/s, 6 in flight; Lever and Ashby 6/6), a 429 pauses the host for its Retry-After (15s default, 2 min cap) and the refused board is read once more at the end of the same pass. Those shard workers now run every 10 minutes start to start, so the slower polite round does not stretch the cadence. Found by Codex's counters, built by Claude, reviewed by Claude's review agent."},
     {"version": "2.59.0", "date": "2026-12-18", "status": "active", "change": "Speed release, written by Codex and reviewed by Claude and its review agent (shared notes): Indeed fast pass every 5 minutes for the last hour (main titles every pass, remote required, pauses 30 minutes after 3 empty passes so a block is never hammered); new jobs are scored ~2 seconds after they land instead of up to a minute; board refresh fixes (bounded catch-up, no repeated heavy refetch, Just Found groups by found time, Found-in-X badge, LinkedIn shown as paused); Workday relative dates (Posted Today / N Days Ago) stored date-only instead of a made-up clock time; debug counts read both time formats; per-request HTTP logs off (Railway was dropping our log lines) and Greenhouse sweeps now log status, cache and shard counters to explain its 38-minute median."},
     {"version": "2.58.1", "date": "2026-12-18", "status": "active", "change": "Freshness meter measures the right thing (agreed with Codex after the first live read): the main view is now jobs POSTED in the last 48h, so it answers how fast fresh jobs are caught. Jobs FOUND in the window stay as a second view with found_late (posted more than 48h before we saw them), which is what dominated v2.58.0: Greenhouse median ~47 days came from old postings at newly added companies. Workday is labelled an estimate (relative Posted N Days Ago)."},
     {"version": "2.58.0", "date": "2026-12-17", "status": "active", "change": "Freshness meter, the scoreboard for the owner's goal of being among the first 20-30 applicants: GET /api/debug/freshness shows, per source, minutes from the employer posting a job to ScoutPilot first seeing it (median, p90, share found within 5/15/30/60/120 minutes), for relevant jobs found in the last 72h, plus the same view for jobs found since the last deploy. Only minute-precise posted times are measured; date-only, missing, unreadable and future times are counted by reason. Planned with Codex in the shared notes and reviewed by it."},
@@ -962,14 +963,20 @@ async def lifespan(app: FastAPI):
             except Exception as e:
                 logger.error(f"[Worker] {getattr(fn, '__name__', 'fn')} failed for {p.get('title')}: {e}")
 
-    async def _worker(name: str, interval: int, body, *, wait=asyncio.sleep):
+    async def _worker(name: str, interval: int, body, *, wait=asyncio.sleep,
+                      start_to_start: bool = False):
         await asyncio.sleep(3)  # small startup stagger
         while True:
+            t0 = time.monotonic()
             try:
                 await body()
             except Exception as e:
                 logger.error(f"[Worker:{name}] crashed: {e}")
-            await wait(interval)
+            # v2.60.0: rate-limited ATS sweeps now take minutes (every board read,
+            # politely), so their interval runs start to start; a fixed sleep
+            # after the body would stretch a 10-minute cadence to ~15.
+            elapsed = time.monotonic() - t0
+            await wait(max(30.0, interval - elapsed) if start_to_start else interval)
 
     # One independent worker per ATS platform — each rotates its own companies
     # at its own cadence, so a slow platform (Workday POST+pagination) never
@@ -1221,13 +1228,16 @@ async def lifespan(app: FastAPI):
     # answers unchanged boards with 304/empty so a pass is now cheap anyway.
     for _sh in range(4):
         asyncio.create_task(_worker(
-            f"ATS-greenhouse-{_sh+1}", 600, _make_ats_body("greenhouse", _sh, 4)))
+            f"ATS-greenhouse-{_sh+1}", 600, _make_ats_body("greenhouse", _sh, 4),
+            start_to_start=True))
     for _sh in range(3):
         asyncio.create_task(_worker(
-            f"ATS-ashby-{_sh+1}", 600, _make_ats_body("ashby", _sh, 3)))
+            f"ATS-ashby-{_sh+1}", 600, _make_ats_body("ashby", _sh, 3),
+            start_to_start=True))
     for _sh in range(2):
         asyncio.create_task(_worker(
-            f"ATS-lever-{_sh+1}", 600, _make_ats_body("lever", _sh, 2)))
+            f"ATS-lever-{_sh+1}", 600, _make_ats_body("lever", _sh, 2),
+            start_to_start=True))
     for _sh in range(2):
         asyncio.create_task(_worker(
             f"ATS-smartrecruiters-{_sh+1}", 600,

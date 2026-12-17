@@ -86,6 +86,97 @@ def _shape_of(content: bytes) -> str:
     return "{" if head == b"{" else "[" if head == b"[" else ""
 
 
+class HostLimiter:
+    """One per API host, shared by every BoardClient in the process (v2.60.0).
+
+    Measured 17 Dec on Railway: four Greenhouse shards started together with 8
+    requests in flight each, ~2,600 requests in ~10s, and boards-api answered
+    HTTP 429 to 24-41% of boards. A 429'd board was not read that round, so a
+    new job waited for a later round: the 38-minute median. A steady rate plus
+    a shared in-flight cap reads every board; a 429 pauses the whole host."""
+
+    def __init__(self, rate: float, max_inflight: int):
+        self.rate = rate
+        self.burst = max(1.0, rate)
+        self.tokens = self.burst
+        self.last = time.monotonic()
+        self.max_inflight = max_inflight
+        self._sem: asyncio.Semaphore | None = None
+        self._lock: asyncio.Lock | None = None
+        self._loop = None
+        self.paused_until = 0.0
+
+    def _prims(self):
+        # Created inside the running loop (tests run several loops in turn).
+        loop = asyncio.get_running_loop()
+        if self._sem is None or self._loop is not loop:
+            self._sem, self._lock, self._loop = asyncio.Semaphore(self.max_inflight), asyncio.Lock(), loop
+        return self._sem, self._lock
+
+    async def acquire(self):
+        sem, lock = self._prims()
+        await sem.acquire()
+        try:
+            while True:
+                async with lock:
+                    now = time.monotonic()
+                    if now < self.paused_until:
+                        wait = self.paused_until - now
+                    else:
+                        self.tokens = min(self.burst, self.tokens + (now - self.last) * self.rate)
+                        self.last = now
+                        if self.tokens >= 1:
+                            self.tokens -= 1
+                            return
+                        wait = (1 - self.tokens) / self.rate
+                await asyncio.sleep(wait)
+        except BaseException:
+            sem.release()
+            raise
+
+    def release(self):
+        if self._sem is not None:
+            self._sem.release()
+
+    def pause(self, seconds: float):
+        self.paused_until = max(self.paused_until, time.monotonic() + seconds)
+
+
+# requests/second and in-flight cap per host, shared across shards and lanes.
+_HOST_LIMITS = {
+    "boards-api.greenhouse.io": (8.0, 6),
+    "api.lever.co": (6.0, 6),
+    "api.ashbyhq.com": (6.0, 6),
+}
+_HOST_LIMITERS: dict = {}
+RATE_LIMIT_PAUSE_DEFAULT = 15.0
+RATE_LIMIT_PAUSE_MAX = 120.0
+
+# The company a fetch is for, so a 429'd board can be retried at the end of the pass.
+import contextvars as _contextvars
+_CURRENT_COMPANY: _contextvars.ContextVar = _contextvars.ContextVar("ats_company", default=None)
+
+
+def _limiter_for(url):
+    host = httpx.URL(str(url)).host
+    spec = _HOST_LIMITS.get(host)
+    if spec is None:
+        return None
+    lim = _HOST_LIMITERS.get(host)
+    if lim is None:
+        lim = _HOST_LIMITERS[host] = HostLimiter(*spec)
+    return lim
+
+
+def _retry_after_seconds(resp: httpx.Response) -> float:
+    raw = (resp.headers.get("retry-after") or "").strip()
+    try:
+        secs = float(raw)
+    except ValueError:
+        secs = RATE_LIMIT_PAUSE_DEFAULT
+    return max(1.0, min(secs, RATE_LIMIT_PAUSE_MAX))
+
+
 class BoardClient(httpx.AsyncClient):
     """httpx client that answers an unchanged board with an empty payload."""
 
@@ -94,6 +185,7 @@ class BoardClient(httpx.AsyncClient):
         self.unchanged = 0
         self.stats = Counter()
         self.cache_seconds = {}
+        self.rate_limited: list[dict] = []
 
     def _observe_response(self, resp: httpx.Response):
         self.stats[str(resp.status_code)] += 1
@@ -124,12 +216,29 @@ class BoardClient(httpx.AsyncClient):
             h["If-None-Match"] = st["etag"]
             kw["headers"] = h
         self.stats["warm" if fresh else "cold"] += 1
+        lim = _limiter_for(url)
+        if lim is not None:
+            await lim.acquire()
         try:
             resp = await super().request(method, url, **kw)
         except Exception as exc:
             self.stats[type(exc).__name__] += 1
             raise
+        finally:
+            if lim is not None:
+                lim.release()
         self._observe_response(resp)
+        if resp.status_code == 429 and lim is not None:
+            # Only limited hosts are retried, and never when the host asks for a
+            # longer wait than we will pause for (Workable once sent 86,287s).
+            lim.pause(_retry_after_seconds(resp))
+            try:
+                asked = float((resp.headers.get("retry-after") or "0").strip())
+            except ValueError:
+                asked = 0.0
+            company = _CURRENT_COMPANY.get()
+            if company is not None and asked <= RATE_LIMIT_PAUSE_MAX:
+                self.rate_limited.append(company)
         if resp.status_code == 304 and st is not None:
             self.unchanged += 1
             st["ts"] = st["ts"] if fresh else time.monotonic()
@@ -1459,6 +1568,7 @@ async def _fetch_platform(
         async def _one(company):
             async with sem:
                 _prog["started"] += 1
+                _CURRENT_COMPANY.set(company)
                 try:
                     r = await fetcher(client, company, profile_id, search_terms)
                     _prog["rows"] += len(r or [])
@@ -1479,6 +1589,20 @@ async def _fetch_platform(
         _pt = asyncio.create_task(_progress())
         try:
             results = await asyncio.gather(*[_one(c) for c in companies], return_exceptions=True)
+            # A board answered 429 was not read: try each once more, now that the
+            # host limiter has paused and refilled (v2.60.0). insert_job dedups,
+            # so a board that half-succeeded cannot double-insert.
+            seen_ids, retry = set(), []
+            for c in client.rate_limited:
+                if id(c) not in seen_ids:
+                    seen_ids.add(id(c))
+                    retry.append(c)
+            client.rate_limited = []
+            if retry:
+                client.stats["retried_429"] += len(retry)
+                again = await asyncio.gather(*[_one(c) for c in retry], return_exceptions=True)
+                client.stats["still_429"] += len({id(c) for c in client.rate_limited})
+                results = list(results) + list(again)
         finally:
             _pt.cancel()
         logger.info(f"[{platform}] sweep done {len(companies)} companies, "
