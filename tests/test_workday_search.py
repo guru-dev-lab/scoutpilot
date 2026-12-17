@@ -48,3 +48,9 @@ assert all(c["searchText"] for c in client.calls), "every call must carry a prof
 assert len(client.calls) <= a.WORKDAY_QUERIES * a.WORKDAY_PAGES_PER_QUERY
 assert inserted[0]["work_type"] == "remote"
 print(f"OK: {len(titles)} analyst rows from a 2,000-row board in {len(client.calls)} calls")
+
+assert all(j["posted_at"].endswith("T00:00:00") for j in inserted)
+for label in ("Posted Yesterday", "Posted 2 days ago", "Posted 30+ Days Ago"):
+    assert a._workday_posted_at(label).endswith("T00:00:00")
+assert a._workday_posted_at("2026-12-17T11:42:00Z") == "2026-12-17T11:42:00Z"
+assert a._workday_posted_at("") == ""

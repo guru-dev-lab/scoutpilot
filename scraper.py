@@ -3,6 +3,7 @@ Job scraper engine — pulls from multiple sources and normalizes into a common 
 Aggressively finds direct company application URLs.
 """
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import time
 import logging
 import re
@@ -499,6 +500,11 @@ def _normalize_job(row: dict, source: str, profile_id: Optional[int] = None) -> 
     }
 
 
+# wait_for cannot stop synchronous requests already running in a thread.
+# Serialize even after a timeout so the next call cannot overlap that request.
+_jobspy_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jobspy")
+
+
 async def scrape_jobspy(
     search_term: str,
     location: str = "",
@@ -511,6 +517,9 @@ async def scrape_jobspy(
     use_proxy: bool = False,
     is_remote: bool = False,
     google_search_term: str = "",
+    require_remote: bool = False,
+    raise_on_timeout: bool = False,
+    raw_results: Optional[asyncio.Event] = None,
 ) -> list[dict]:
     """
     Scrape jobs using JobSpy (LinkedIn, Indeed, Glassdoor, Google, ZipRecruiter).
@@ -568,17 +577,21 @@ async def scrape_jobspy(
     loop = asyncio.get_event_loop()
     try:
         df = await asyncio.wait_for(
-            loop.run_in_executor(None, _scrape),
+            loop.run_in_executor(_jobspy_pool, _scrape),
             timeout=timeout,
         )
     except asyncio.TimeoutError:
         logger.warning(f"[JobSpy] TIMEOUT after {timeout}s for '{search_term}' {sites} — skipping")
+        if raise_on_timeout:
+            raise
         return []
 
     if df is None or df.empty:
         logger.info("[JobSpy] No results returned")
         return []
 
+    if raw_results is not None:
+        raw_results.set()
     jobs = []
     inserted = 0
     blocked = 0
@@ -599,6 +612,9 @@ async def scrape_jobspy(
             blocked += 1
             continue
 
+        # JobSpy Indeed uses a date filter INSTEAD of the remote filter.
+        if require_remote and job["work_type"] != "remote":
+            continue
         if not job["title"] or not job["source_url"]:
             continue
 
@@ -2798,6 +2814,70 @@ async def scrape_light_for_profile(profile: dict) -> int:
                 total_new += len(result)
     logger.info(f"[Light:{title}] +{total_new} new jobs")
     return total_new
+
+
+_indeed_empty_cycles = 0
+_indeed_resume_at = 0.0
+
+
+async def indeed_fast_pass(profiles: list[dict], cycle: int) -> int:
+    """One recent page per primary search, then one rotating variant per profile.
+
+    JobSpy sorts Indeed by relevance and returns day-only dates. Bound the
+    upstream window instead of treating discovery time as publication time.
+    Keep the 48h worker for delayed indexing, other locations and recovery.
+    """
+    global _indeed_empty_cycles, _indeed_resume_at
+    if time.monotonic() < _indeed_resume_at:
+        return 0
+    if not profiles or "indeed" not in await get_enabled_sources():
+        return 0
+    searches = {}
+    variants = {}
+    for profile in profiles:
+        terms = _build_profile_terms(profile)
+        remote = bool(profile.get("remote_only") or settings.remote_only)
+        locations = profile.get("locations") or (["USA"] if remote else [""])
+        loc = locations[cycle % len(locations)]
+        searches.setdefault((terms[0].casefold(), loc, remote), (terms[0], profile["id"]))
+        if len(terms) > 1:
+            # Advance only after visiting every location for this variant.
+            term = terms[1 + (cycle // len(locations)) % (len(terms) - 1)]
+            variants.setdefault((term.casefold(), loc, remote), (term, profile["id"]))
+    for key, value in variants.items():
+        searches.setdefault(key, value)
+
+    total = 0
+    raw_results = asyncio.Event()
+    # Queue behind at most the current broad search, not one per title.
+    started = time.monotonic()
+    async with _get_jobspy_semaphore():
+        wait = time.monotonic() - started
+        for index, ((_, loc, remote), (term, pid)) in enumerate(searches.items()):
+            if index:
+                await asyncio.sleep(1.5)
+            try:
+                jobs = await scrape_jobspy(
+                    search_term=term, location=loc, profile_id=pid,
+                    results_wanted=100, hours_old=1, sites=["indeed"],
+                    timeout=60, is_remote=remote, require_remote=remote, raise_on_timeout=True,
+                    raw_results=raw_results,
+                )
+                total += len(jobs)
+            except asyncio.TimeoutError:
+                logger.warning("[IndeedFast] timed out, backing off until the next cycle")
+                break
+            except Exception:
+                logger.exception("[IndeedFast] failed search for %s", term)
+    # Duplicates still prove that the upstream endpoint returned listings.
+    _indeed_empty_cycles = 0 if raw_results.is_set() or total else _indeed_empty_cycles + 1
+    if _indeed_empty_cycles >= 3:
+        _indeed_resume_at = time.monotonic() + 1800
+        _indeed_empty_cycles = 0
+        logger.warning("[IndeedFast] three empty responses across full cycles, pausing for 30 min")
+    logger.info("[IndeedFast] queue %.1fs, elapsed %.1fs, +%d new",
+                wait, time.monotonic() - started, total)
+    return total
 
 
 async def scrape_jobspy_for_profile(profile: dict, cycle_number: int = 0) -> int:

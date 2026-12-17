@@ -15,6 +15,7 @@ break existing sources.
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 import json
 import logging
 import os
@@ -91,6 +92,23 @@ class BoardClient(httpx.AsyncClient):
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self.unchanged = 0
+        self.stats = Counter()
+        self.cache_seconds = {}
+
+    def _observe_response(self, resp: httpx.Response):
+        self.stats[str(resp.status_code)] += 1
+        self.stats["bytes"] += resp.num_bytes_downloaded
+        if resp.status_code not in (200, 304):
+            return
+        # Capture aggregate cache evidence only, never URLs or response bodies.
+        cc = resp.headers.get("cache-control", "")
+        for name, raw in (("age", resp.headers.get("age", "")), ("max-age", cc), ("s-maxage", cc)):
+            match = re.search(r"(?i)(?:^|,\s*)" + name + r'="?([0-9]{1,10})', raw) if name != "age" else re.fullmatch(r"([0-9]{1,10})", raw)
+            if match:
+                value = int(match.group(1))
+                self.cache_seconds[name] = max(value, self.cache_seconds.get(name, 0))
+        if "no-cache" in cc.lower() or "no-store" in cc.lower():
+            self.stats["no_cache"] += 1
 
     async def _board_request(self, method: str, url, **kw):
         body = None
@@ -105,7 +123,13 @@ class BoardClient(httpx.AsyncClient):
             h = dict(kw.get("headers") or {})
             h["If-None-Match"] = st["etag"]
             kw["headers"] = h
-        resp = await super().request(method, url, **kw)
+        self.stats["warm" if fresh else "cold"] += 1
+        try:
+            resp = await super().request(method, url, **kw)
+        except Exception as exc:
+            self.stats[type(exc).__name__] += 1
+            raise
+        self._observe_response(resp)
         if resp.status_code == 304 and st is not None:
             self.unchanged += 1
             st["ts"] = st["ts"] if fresh else time.monotonic()
@@ -446,9 +470,17 @@ async def fetch_greenhouse(
             return []
         data = resp.json()
     except Exception as e:
+        if isinstance(client, BoardClient) and isinstance(e, ValueError):
+            client.stats["parse_error"] += 1
         logger.warning(f"[Greenhouse:{slug}] fetch error: {e}")
         return []
 
+    if isinstance(client, BoardClient) and not resp.extensions.get("board_unchanged"):
+        if not isinstance(data, dict) or not isinstance(data.get("jobs"), list):
+            client.stats["bad_shape"] += 1
+        else:
+            client.stats["parsed_boards"] += 1
+            client.stats["listed_jobs"] += len(data["jobs"])
     jobs_raw = data.get("jobs", []) or []
     inserted: list[dict] = []
 
@@ -512,6 +544,8 @@ async def fetch_greenhouse(
             if was_inserted:
                 inserted.append(job)
         except Exception as e:
+            if isinstance(client, BoardClient):
+                client.stats["item_error"] += 1
             logger.debug(f"[Greenhouse:{slug}] item skip: {e}")
             continue
 
@@ -744,6 +778,17 @@ async def fetch_ashby(
 # Workday adapter
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _workday_posted_at(label: str) -> str:
+    """Workday relative day labels carry no time of day."""
+    stamp = _normalize_posted_at(label)
+    if stamp and re.fullmatch(
+        r"(?i)(?:posted\s+)?(?:today|yesterday|\d+\+?\s*(?:day|week|month)s?\s+ago)",
+        label.strip(),
+    ):
+        return stamp[:10] + "T00:00:00"
+    return stamp
+
+
 async def fetch_workday(
     client: httpx.AsyncClient,
     company: dict,
@@ -878,7 +923,7 @@ async def fetch_workday(
                 "source": "workday",
                 "source_url": apply_url,
                 "direct_apply_url": apply_url,
-                "posted_at": _normalize_posted_at(posted_on),
+                "posted_at": _workday_posted_at(posted_on),
                 "is_direct_apply": True,
                 "search_profile_id": profile_id,
             }
@@ -1374,6 +1419,7 @@ async def _fetch_platform(
     companies: list[dict],
     profile_id: Optional[int],
     search_terms: list[str],
+    *, sweep: str = "manual",
 ) -> int:
     """Fetch all companies for one ATS platform with concurrency limit and cap."""
     if not companies:
@@ -1436,7 +1482,15 @@ async def _fetch_platform(
         finally:
             _pt.cancel()
         logger.info(f"[{platform}] sweep done {len(companies)} companies, "
-                    f"{_prog['rows']} inserted, {client.unchanged} unchanged, {time.monotonic() - _t0:.0f}s")
+                    f"{_prog['rows']} inserted, {client.unchanged} unchanged, {time.monotonic() - _t0:.0f}s "
+                    f"{sweep} counters={dict(client.stats)}")
+        if platform == "greenhouse":
+            roster = "\n".join(str(c.get("slug", "")) for c in companies)
+            logger.info("[GH-health] %s roster=%s boards=%d unchanged=%d inserted=%d "
+                        "elapsed=%.1fs cache_max_seconds=%s",
+                        sweep, _hashlib.sha256(roster.encode()).hexdigest()[:10],
+                        len(companies), client.unchanged, _prog["rows"], time.monotonic() - _t0,
+                        client.cache_seconds)
         # A platform that sweeps hundreds of boards and inserts nothing is the
         # signature of a silent failure, not a quiet day — fetch_greenhouse once
         # raised NameError on every single item into a per-item debug handler
@@ -1513,7 +1567,9 @@ async def scrape_all_ats(
             + (f" [shard {shard + 1}/{shards}]" if shards > 1 else "")
         )
         try:
-            count = await _fetch_platform(platform, slice_, profile_id, search_terms)
+            count = await _fetch_platform(
+                platform, slice_, profile_id, search_terms,
+                sweep=f"cycle={cycle_number} shard={shard+1}/{shards}")
             results[platform] = count
         except Exception as e:
             logger.error(f"[ATS] {platform} dispatcher crashed: {e}")

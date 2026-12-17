@@ -648,6 +648,19 @@ async def _already_have(job_data: dict) -> str:
         return ""   # fall through to the full check under the lock
 
 
+# Successful inserts notify the single scoring worker. Bursts share one wakeup.
+_score_pending = asyncio.Event()
+
+
+async def wait_for_scoring(interval: float) -> None:
+    try:
+        await asyncio.wait_for(_score_pending.wait(), timeout=interval)
+    except asyncio.TimeoutError:
+        return  # Periodic fallback covers restarts and failed batches.
+    await asyncio.sleep(2)
+    _score_pending.clear()  # Before the next SELECT, never after scoring.
+
+
 async def insert_job(job_data: dict) -> bool:
     """Insert a job if it doesn't already exist. Serialised against other writers."""
     why = await _already_have(job_data)
@@ -822,6 +835,7 @@ async def _insert_job_unlocked(job_data: dict) -> bool:
             ),
         )
         await db.commit()
+        _score_pending.set()
         return True
     finally:
         await db.close()

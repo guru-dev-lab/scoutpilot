@@ -20,4 +20,5 @@ assert interval("Scoring") >= 60, "scoring pass every minute is plenty for ~10 r
 assert interval("Workday-Seed") >= 3600, "live Workday tenant guessing (12 probes a pass) hourly, not every 3 min"
 assert interval("Light") >= 900 and interval("Enrich-ATS") >= 900, "light sources + ATS enrich every 15 min"
 assert interval("JobSpy") >= 1800, "Indeed via JobSpy every 30 min (1,000 rows a pass, ~5 new)"
+assert interval("Indeed-fast") >= 300, "recent Indeed queries no faster than every five minutes"
 print("OK: cadence + concurrency at cost-sane values")

@@ -1240,19 +1240,27 @@ function renderJobList(append) {
     if (append && _displayedJobIds.has(job.id)) continue;
     _displayedJobIds.add(job.id);
 
-    var effectiveDate = getEffectiveTime(job);
-    // Badge matches the sort/grouping: show the effective (capped) age, so a
-    // fresh date-only job reads "Xh ago" and an old one reads "Nd ago".
+    var byDiscovery = document.getElementById('filterSort').value === 'first_seen_at:DESC';
+    var effectiveDate = byDiscovery ? parseDate(job.first_seen_at) : getEffectiveTime(job);
     var effectiveAgo = effectiveDate ? getTimeAgoFromDate(effectiveDate) : '';
-    var pMs = getPostedMs(job);
+    var pMs = effectiveDate ? Date.now() - effectiveDate.getTime() : null;
+    let postedDay = null;
+    if (byDiscovery) effectiveAgo = 'Found ' + effectiveAgo;
+    else if (isDayStamp(job.posted_at) || (job.source === 'workday' && job.posted_at)) {
+      const day = parseDate(job.posted_at.slice(0, 10));
+      effectiveAgo = day ? 'Posted ' + day.toLocaleDateString('en-US', {month:'short', day:'numeric', timeZone:'UTC'}) : '';
+      // A date alone cannot establish a posting within the last hour.
+      if (day) postedDay = new Date(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate());
+    }
+    else if (!job.posted_at) effectiveAgo = 'Found ' + effectiveAgo;
 
     // Time group headers
     var groupLabel = '';
     if (pMs !== null) {
-      if (pMs < 3600000) groupLabel = 'Just Now';
-      else if (pMs < 14400000) groupLabel = 'Last Few Hours';
+      if (!postedDay && pMs < 3600000) groupLabel = 'Just Now';
+      else if (!postedDay && pMs < 14400000) groupLabel = 'Last Few Hours';
       else {
-        var jobDate = new Date(Date.now() - pMs);
+        var jobDate = postedDay || new Date(Date.now() - pMs);
         var today = new Date(); today.setHours(0,0,0,0);
         var yesterday = new Date(today); yesterday.setDate(yesterday.getDate() - 1);
         var jobDay = new Date(jobDate); jobDay.setHours(0,0,0,0);
@@ -1277,7 +1285,9 @@ function renderJobList(append) {
 
     // Status class
     var statusCls = job.status ? 'status-' + job.status : 'status-new';
-    var isHot = (pMs !== null && pMs < 3600000);
+    var posted = parseDate(job.posted_at);
+    var age = posted ? Date.now() - posted.getTime() : null;
+    var isHot = !['workday', 'governmentjobs'].includes(job.source) && age !== null && age >= 0 && age < 3600000 && !isDayStamp(job.posted_at);
     var cardCls = 'job-card ' + statusCls + (isHot ? ' hot-card' : '');
     if (_selectedJob && _selectedJob.id === job.id) cardCls += ' active';
 
@@ -1314,7 +1324,8 @@ function renderJobList(append) {
       + '</div>'
       + '</div>'
       + '<div class="card-right">'
-      + '<div class="card-time">' + effectiveAgo + '</div>'
+      + '<div class="card-time">' + esc(effectiveAgo) + '</div>'
+      + discoveryBadge(job)
       + '</div>'
       + '</div>';
   }
@@ -1586,6 +1597,8 @@ function formatDescription(raw) {
 async function checkForNewJobs() {
   if (_pollInFlight) return;
   const generation = _feedGeneration;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
   _pollInFlight = true;
 
   try {
@@ -1599,16 +1612,18 @@ async function checkForNewJobs() {
     var location = (document.getElementById('filterLocation') || {}).value || '';
     var profileId = _selectedProfiles.join(',');
 
+    const pollSize = 20;
     const [sortBy, sortDir] = document.getElementById('filterSort').value.split(':');
     var params = new URLSearchParams({
       hours: (status === 'saved' || status === 'applied') ? 720 : hours, min_relevance: relevance, min_trust: 0,
       source: source, work_type: workType, status: status, direct_only: window.SP_DIRECT_ONLY ? '1' : '',
       sort_by: sortBy, sort_dir: sortDir, search: search, skill: skill,
-      limit: 20, offset: 0, profile: profileId,
+      limit: pollSize, offset: 0, profile: profileId,
     });
     if (location) params.set('location', location);
 
-    var res = await fetch(API + '/api/jobs?' + params);
+    const readPage = () => fetch(API + '/api/jobs?' + params, {signal: controller.signal});
+    var res = await readPage();
     if (res.status === 401) {
       // The poll ran every 60s and fed {"error":"unauthorized"} straight into
       // `data.jobs || []`, so an expired session looked exactly like "no new
@@ -1623,11 +1638,23 @@ async function checkForNewJobs() {
     if (generation !== _feedGeneration) return;
     var latestJobs = data.jobs || [];
 
+    // A burst can push the last displayed row beyond the first 20.
+    // Re-read the head once, avoiding offset drift while new rows arrive.
+    const pendingIds = new Set(_pendingNewJobs.map(j => j.id));
+    if (latestJobs.length === pollSize &&
+        latestJobs.every(j => !_displayedJobIds.has(j.id) && !pendingIds.has(j.id))) {
+      params.set('limit', '200');
+      const catchup = await readPage();
+      if (catchup.ok) latestJobs = (await catchup.json()).jobs || latestJobs;
+      if (generation !== _feedGeneration) return;
+    }
     // Find jobs we have not displayed yet
     var newOnes = latestJobs.filter(function(j) { return !_displayedJobIds.has(j.id); });
 
     if (newOnes.length > 0) {
-      _pendingNewJobs = newOnes;
+      const pending = new Map(_pendingNewJobs.map(j => [j.id, j]));
+      newOnes.forEach(j => pending.set(j.id, j));
+      _pendingNewJobs = Array.from(pending.values()).filter(j => !_displayedJobIds.has(j.id));
       var panel = document.getElementById('jobListPanel');
       // Live feed: if the user is at (or near) the top of the list, stream the
       // new jobs straight in automatically. If they've scrolled down to read,
@@ -1637,7 +1664,7 @@ async function checkForNewJobs() {
         showNewJobs();
       } else {
         var bar = document.getElementById('newJobsBar');
-        document.getElementById('newJobsText').textContent = newOnes.length + ' new job' + (newOnes.length > 1 ? 's' : '') + ' found';
+        document.getElementById('newJobsText').textContent = _pendingNewJobs.length + ' new job' + (_pendingNewJobs.length > 1 ? 's' : '') + ' found';
         bar.classList.add('visible');
       }
     }
@@ -1649,6 +1676,7 @@ async function checkForNewJobs() {
   } catch (e) {
     // Retry on the next tick.
   } finally {
+    clearTimeout(timer);
     _pollInFlight = false;
   }
 }
@@ -1664,7 +1692,7 @@ function showNewJobs() {
   var _wt = document.getElementById('filterWorkType').value;
   var _minRel = parseInt(document.getElementById('filterRelevance').value || '0', 10);
   _pendingNewJobs = _pendingNewJobs.filter(function(j) {
-    if (_wt) {
+    if (_wt && _wt !== 'all') {
       var jt = j.work_type || (j.is_remote ? 'remote' : 'onsite');
       if (jt !== _wt) return false;
     }
@@ -2100,6 +2128,10 @@ async function loadCompanyStats() {
 
 function updateScrapeStatus(status) {
   var el = document.getElementById('scrapeStatus');
+  const linkedin = document.querySelector('#filterSource option[value="linkedin"]');
+  if (linkedin && typeof status.has_proxy === 'boolean') {
+    linkedin.textContent = status.has_proxy ? 'LinkedIn' : 'LinkedIn (collection paused)';
+  }
   var s = status.scraper;
   if (!s || !s.timestamp) {
     el.innerHTML = '<span class="dot gray"></span> Waiting for first scrape...';
@@ -2311,6 +2343,20 @@ function getTimeAgoFromDate(d) {
   if (days === 1) return 'Yesterday';
   if (days < 7) return days + 'd ago';
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+function isDayStamp(raw) {
+  return /^\d{4}-\d{2}-\d{2}(?:$|[ T]00:00:00)/.test(raw || '');
+}
+
+function discoveryBadge(job) {
+  // Legacy Workday rows can contain today's scrape clock in posted_at.
+  if (['workday', 'governmentjobs'].includes(job.source) || isDayStamp(job.posted_at)) return '';
+  const posted = parseDate(job.posted_at), seen = parseDate(job.first_seen_at);
+  if (!posted || !seen || seen < posted) return '';
+  const mins = Math.floor((seen - posted) / 60000);
+  const lag = mins < 1 ? '&lt;1m' : mins < 60 ? mins + 'm' : Math.floor(mins / 60) + 'h ' + mins % 60 + 'm';
+  return '<div class="card-time" title="Estimated delay from the source timestamp to first discovery">Found in ' + lag + '</div>';
 }
 
 function getEffectiveTime(job) {

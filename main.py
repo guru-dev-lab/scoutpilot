@@ -29,9 +29,10 @@ _AI_BAND_HIGH = 75
 # site and i dont like that.. its like easy apply".
 SIGNUP_WALL_SOURCES = ("himalayas", "himalayas_rss", "jobicy", "jobicy_rss")
 
-BUILD_VERSION = "2.58.1"
+BUILD_VERSION = "2.59.0"
 BUILD_DATE = "2026-12-17"
 RECENT_CHANGES = [
+    {"version": "2.59.0", "date": "2026-12-18", "status": "active", "change": "Speed release, written by Codex and reviewed by Claude and its review agent (shared notes): Indeed fast pass every 5 minutes for the last hour (main titles every pass, remote required, pauses 30 minutes after 3 empty passes so a block is never hammered); new jobs are scored ~2 seconds after they land instead of up to a minute; board refresh fixes (bounded catch-up, no repeated heavy refetch, Just Found groups by found time, Found-in-X badge, LinkedIn shown as paused); Workday relative dates (Posted Today / N Days Ago) stored date-only instead of a made-up clock time; debug counts read both time formats; per-request HTTP logs off (Railway was dropping our log lines) and Greenhouse sweeps now log status, cache and shard counters to explain its 38-minute median."},
     {"version": "2.58.1", "date": "2026-12-18", "status": "active", "change": "Freshness meter measures the right thing (agreed with Codex after the first live read): the main view is now jobs POSTED in the last 48h, so it answers how fast fresh jobs are caught. Jobs FOUND in the window stay as a second view with found_late (posted more than 48h before we saw them), which is what dominated v2.58.0: Greenhouse median ~47 days came from old postings at newly added companies. Workday is labelled an estimate (relative Posted N Days Ago)."},
     {"version": "2.58.0", "date": "2026-12-17", "status": "active", "change": "Freshness meter, the scoreboard for the owner's goal of being among the first 20-30 applicants: GET /api/debug/freshness shows, per source, minutes from the employer posting a job to ScoutPilot first seeing it (median, p90, share found within 5/15/30/60/120 minutes), for relevant jobs found in the last 72h, plus the same view for jobs found since the last deploy. Only minute-precise posted times are measured; date-only, missing, unreadable and future times are counted by reason. Planned with Codex in the shared notes and reviewed by it."},
     {"version": "2.57.4", "date": "2026-12-17", "status": "active", "change": "Board fixes found by Codex (patch reviewed by Claude): Just Found now really sorts by when we found the job (the browser re-sorted every view by posted time); the auto-refresh uses the sort, direct-only and saved/applied window the owner picked; an empty board keeps polling instead of stopping forever; stale or overlapping refresh responses are dropped."},
@@ -167,6 +168,9 @@ logging.basicConfig(
     format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
 )
 logger = logging.getLogger("scoutpilot")
+# Per-request HTTP logs obscure actual sweep summaries on Railway.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 # Scheduler
 scheduler = AsyncIOScheduler()
@@ -958,14 +962,14 @@ async def lifespan(app: FastAPI):
             except Exception as e:
                 logger.error(f"[Worker] {getattr(fn, '__name__', 'fn')} failed for {p.get('title')}: {e}")
 
-    async def _worker(name: str, interval: int, body):
+    async def _worker(name: str, interval: int, body, *, wait=asyncio.sleep):
         await asyncio.sleep(3)  # small startup stagger
         while True:
             try:
                 await body()
             except Exception as e:
                 logger.error(f"[Worker:{name}] crashed: {e}")
-            await asyncio.sleep(interval)
+            await wait(interval)
 
     # One independent worker per ATS platform — each rotates its own companies
     # at its own cadence, so a slow platform (Workday POST+pagination) never
@@ -989,6 +993,14 @@ async def lifespan(app: FastAPI):
         return _body
 
     _jobspy_cycle = {"n": 0}
+
+    indeed_cycle = 0
+
+    async def _indeed_fast_body():
+        nonlocal indeed_cycle
+        from scraper import indeed_fast_pass
+        await indeed_fast_pass(await get_profiles(), indeed_cycle)
+        indeed_cycle += 1
 
     async def _jobspy_body():
         from scraper import scrape_jobspy_for_profile
@@ -1242,6 +1254,7 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(_worker("Light", 900, _light_body))
     # Built In (v2.57.0): its own fast worker, every 5 minutes, last-day window.
     asyncio.create_task(_worker("BuiltIn", 300, _builtin_body))
+    asyncio.create_task(_worker("Indeed-fast", 300, _indeed_fast_body))
     asyncio.create_task(_worker("JobSpy", 1800, _jobspy_body)) # LinkedIn/Indeed anti-bot: long interval
     # Three parallel LinkedIn workers, one per workplace type. Remote runs
     # most often because it is the filter the board is browsed with.
@@ -1264,7 +1277,10 @@ async def lifespan(app: FastAPI):
     # survived the US and title filters, so only jobs that made the board cost
     # a second request.
     asyncio.create_task(_worker("Enrich-ATS", 900, _enrich_ats_body))
-    asyncio.create_task(_worker("Scoring", 60, _scoring_body))# classify + hide, keeps up with inflow
+    from database import wait_for_scoring
+    # Keep paid inference on its existing batch cadence.
+    score_wait = asyncio.sleep if settings.anthropic_api_key else wait_for_scoring
+    asyncio.create_task(_worker("Scoring", 60, _scoring_body, wait=score_wait))# classify + hide, keeps up with inflow
     asyncio.create_task(_worker("Discovery", 900, _discovery_body)) # AI finds new companies, forever
     asyncio.create_task(_worker("Discovery-Workday", 5400, _workday_discovery_body)) # gentle, every 90min
 
@@ -1638,7 +1654,7 @@ async def test_sources():
         rows = await db.execute("""
             SELECT source, COUNT(*) as cnt,
                    MAX(first_seen_at) as newest_seen,
-                   SUM(CASE WHEN first_seen_at > datetime('now', '-1 hour') THEN 1 ELSE 0 END) as last_hour
+                   SUM(CASE WHEN datetime(first_seen_at) > datetime('now', '-1 hour') THEN 1 ELSE 0 END) as last_hour
             FROM jobs
             GROUP BY source ORDER BY cnt DESC
         """)
@@ -1933,7 +1949,7 @@ async def api_debug_sources():
         # Also check last 24h
         cursor2 = await db.execute(
             "SELECT source, COUNT(*) as cnt FROM jobs "
-            "WHERE first_seen_at > datetime('now', '-24 hours') "
+            "WHERE datetime(first_seen_at) > datetime('now', '-24 hours') "
             "GROUP BY source ORDER BY cnt DESC"
         )
         rows2 = await cursor2.fetchall()
@@ -2276,7 +2292,7 @@ async def api_debug_pipeline():
                 "FROM jobs GROUP BY bucket ORDER BY bucket")
             out["visible_last_24h"] = await rows(
                 "SELECT COUNT(*) AS n FROM jobs "
-                "WHERE status != 'hidden' AND first_seen_at > datetime('now','-1 day')")
+                "WHERE status != 'hidden' AND datetime(first_seen_at) > datetime('now','-1 day')")
             # What the PAGE actually shows: the first 50 rows in default sort.
             # "Only Workday shows up" is a sort-order question, not a fetching
             # one, so measure the head of the feed rather than raw totals.
@@ -2403,20 +2419,20 @@ async def api_debug_pipeline():
                 "SELECT strftime('%Y-%m-%d %H:00', first_seen_at) AS hour, "
                 "       COUNT(*) AS inserted, "
                 "       SUM(CASE WHEN status != 'hidden' THEN 1 ELSE 0 END) AS visible "
-                "FROM jobs WHERE first_seen_at > datetime('now','-8 hours') "
+                "FROM jobs WHERE datetime(first_seen_at) > datetime('now','-8 hours') "
                 "GROUP BY hour ORDER BY hour DESC")
             out["intake_by_source_1h"] = await rows(
                 "SELECT source, COUNT(*) AS n, "
                 "       SUM(CASE WHEN status != 'hidden' THEN 1 ELSE 0 END) AS visible "
-                "FROM jobs WHERE first_seen_at > datetime('now','-1 hours') "
+                "FROM jobs WHERE datetime(first_seen_at) > datetime('now','-1 hours') "
                 "GROUP BY source ORDER BY n DESC")
             # Exactly what the owner's filter yields: remote + relevance>=50,
             # per profile, over the windows the UI offers.
             out["user_filter_yield"] = await rows(
                 "SELECT COALESCE(p.title,'(none)') AS profile, "
-                "  SUM(CASE WHEN j.first_seen_at > datetime('now','-1 hours') THEN 1 ELSE 0 END) AS last_1h, "
-                "  SUM(CASE WHEN j.first_seen_at > datetime('now','-24 hours') THEN 1 ELSE 0 END) AS last_24h, "
-                "  SUM(CASE WHEN j.first_seen_at > datetime('now','-72 hours') THEN 1 ELSE 0 END) AS last_3d "
+                "  SUM(CASE WHEN datetime(j.first_seen_at) > datetime('now','-1 hours') THEN 1 ELSE 0 END) AS last_1h, "
+                "  SUM(CASE WHEN datetime(j.first_seen_at) > datetime('now','-24 hours') THEN 1 ELSE 0 END) AS last_24h, "
+                "  SUM(CASE WHEN datetime(j.first_seen_at) > datetime('now','-72 hours') THEN 1 ELSE 0 END) AS last_3d "
                 "FROM jobs j LEFT JOIN search_profiles p ON p.id = j.search_profile_id "
                 "WHERE j.status != 'hidden' AND j.work_type='remote' "
                 "  AND j.relevance_score >= 50 "
@@ -2451,7 +2467,7 @@ async def api_debug_pipeline():
             _hosts = await rows(
                 "SELECT COALESCE(NULLIF(direct_apply_url,''), source_url) AS u FROM jobs "
                 "WHERE source IN ('indeed','adzuna','jooble','careerjet','usajobs','findwork') "
-                "  AND first_seen_at > datetime('now','-7 days')")
+                "  AND datetime(first_seen_at) > datetime('now','-7 days')")
             import collections as _c, re as _re
             _hc = _c.Counter()
             for _r in _hosts:
