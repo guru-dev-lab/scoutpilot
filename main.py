@@ -29,9 +29,10 @@ _AI_BAND_HIGH = 75
 # site and i dont like that.. its like easy apply".
 SIGNUP_WALL_SOURCES = ("himalayas", "himalayas_rss", "jobicy", "jobicy_rss")
 
-BUILD_VERSION = "2.57.4"
+BUILD_VERSION = "2.58.0"
 BUILD_DATE = "2026-12-17"
 RECENT_CHANGES = [
+    {"version": "2.58.0", "date": "2026-12-17", "status": "active", "change": "Freshness meter, the scoreboard for the owner's goal of being among the first 20-30 applicants: GET /api/debug/freshness shows, per source, minutes from the employer posting a job to ScoutPilot first seeing it (median, p90, share found within 5/15/30/60/120 minutes), for relevant jobs found in the last 72h, plus the same view for jobs found since the last deploy. Only minute-precise posted times are measured; date-only, missing, unreadable and future times are counted by reason. Planned with Codex in the shared notes and reviewed by it."},
     {"version": "2.57.4", "date": "2026-12-17", "status": "active", "change": "Board fixes found by Codex (patch reviewed by Claude): Just Found now really sorts by when we found the job (the browser re-sorted every view by posted time); the auto-refresh uses the sort, direct-only and saved/applied window the owner picked; an empty board keeps polling instead of stopping forever; stale or overlapping refresh responses are dropped."},
     {"version": "2.57.3", "date": "2026-12-17", "status": "active", "change": "Owner: \"WHY ARE THEY DOWN WHEN YOU JUST FETCHED THEM\". Built In's day labels (Yesterday, N Days Ago) were stored as found-time minus 24h, a made-up clock time, so a Built In job posted yesterday sat ~13h below an Indeed job posted the same day (Indeed dates are date-only and the board ranks them at the next midnight). Day labels are now stored date-only like Indeed's; hour labels stay precise. Boot repair converts the rows already stored."},
     {"version": "2.57.2", "date": "2026-12-17", "status": "active", "change": "Two non-data jobs at 100 on the remote board, owner's report. Data Conversion Analyst (ABC Fitness) on the Data Analyst profile: data conversion and data migration analysts now route to the implementation family, so the fence caps them at 22. Intelligence Analyst (Ideal Innovations) on the Business Intelligence profile: the sanitizer drops Intelligence Analyst from that profile's variants, but the own-variant check still read the raw list, so the title skipped the gate; it now reads the sanitized list. Boot rescore re-judges the board. tests/test_gate_identity.py."},
@@ -117,7 +118,10 @@ RECENT_CHANGES = [
 import asyncio
 import logging
 import json
+import time
 import traceback
+
+import freshness  # at startup, so freshness.BOOT_AT is the deploy time (Codex review)
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 
@@ -1450,7 +1454,7 @@ def _validate_xhire_jwt(token: str) -> bool:
 class AuthMiddleware(BaseHTTPMiddleware):
     """Block all routes except /login when SITE_PASSWORD is set and user has no session."""
 
-    OPEN_PATHS = {"/login", "/favicon.ico", "/healthz", "/api/test-sources", "/api/debug/scrape-log", "/api/debug/sources", "/api/debug/outbound-ip", "/api/debug/storage", "/api/debug/storage-reclaim", "/api/debug/pipeline", "/api/status", "/api/ats-pages", "/api/debug/ats-probe", "/api/debug/workday-raw", "/api/debug/workday-root", "/api/debug/workday-find", "/api/debug/profile", "/api/debug/http-probe", "/api/debug/builtin-probe"}
+    OPEN_PATHS = {"/login", "/favicon.ico", "/healthz", "/api/test-sources", "/api/debug/scrape-log", "/api/debug/sources", "/api/debug/outbound-ip", "/api/debug/storage", "/api/debug/storage-reclaim", "/api/debug/pipeline", "/api/status", "/api/ats-pages", "/api/debug/ats-probe", "/api/debug/workday-raw", "/api/debug/workday-root", "/api/debug/workday-find", "/api/debug/profile", "/api/debug/http-probe", "/api/debug/builtin-probe", "/api/debug/freshness"}
 
     async def dispatch(self, request: Request, call_next):
         # If no password configured, let everything through
@@ -2487,6 +2491,41 @@ async def api_debug_pipeline():
     except Exception as e:
         logger.exception("[Debug] pipeline failed")
         return JSONResponse({"error": str(e)}, status_code=500)
+
+
+@app.get("/api/debug/freshness")
+async def api_debug_freshness(hours: int = Query(72, ge=1, le=168),
+                              min_relevance: int = Query(50, ge=0, le=100)):
+    """Minutes from the employer posting a job to ScoutPilot first seeing it, per
+    source (v2.58.0). Read-only. Only minute-precise posted times are measured;
+    the rest are counted by reason. since_deploy is the same view for rows found
+    after this process started, so a speed change can be read on its own."""
+    key = (hours, min_relevance)
+    hit = _FRESHNESS_CACHE.get(key)
+    if hit and time.monotonic() - hit[0] < 60:
+        return hit[1]
+    from database import get_db
+    db = await get_db()
+    try:
+        cur = await db.execute(
+            "SELECT source, posted_at, first_seen_at, work_type FROM jobs "
+            "WHERE datetime(substr(first_seen_at, 1, 19)) >= datetime('now', ?) "
+            "  AND relevance_score >= ? AND scored_at IS NOT NULL AND scored_at != ''",
+            (f"-{hours} hours", min_relevance))
+        rows = await cur.fetchall()
+    finally:
+        await db.close()
+    rows = [tuple(r) for r in rows]
+    out = {"window_hours": hours, "min_relevance": min_relevance,
+           "deployed_at": freshness.BOOT_AT.isoformat(),
+           "all": freshness.compute(rows),
+           "since_deploy": freshness.compute(rows, since=freshness.BOOT_AT)}
+    _FRESHNESS_CACHE[key] = (time.monotonic(), out)
+    return out
+
+
+# Open route: cache 60s so repeated public hits cannot keep the DB scanning.
+_FRESHNESS_CACHE: dict = {}
 
 
 @app.get("/api/debug/storage")
