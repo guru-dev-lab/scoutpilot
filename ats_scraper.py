@@ -95,9 +95,14 @@ class HostLimiter:
     new job waited for a later round: the 38-minute median. A steady rate plus
     a shared in-flight cap reads every board; a 429 pauses the whole host."""
 
-    def __init__(self, rate: float, max_inflight: int):
+    def __init__(self, rate: float, max_inflight: int, host: str = ""):
+        self.host = host
+        self.base_rate = rate
         self.rate = rate
         self.burst = max(1.0, rate)
+        self.slow_until = 0.0
+        self._last_slowdown = -1e9
+        self.slowdowns = 0
         self.tokens = self.burst
         self.last = time.monotonic()
         self.max_inflight = max_inflight
@@ -123,6 +128,9 @@ class HostLimiter:
                     if now < self.paused_until:
                         wait = self.paused_until - now
                     else:
+                        if self.rate < self.base_rate and now >= self.slow_until:
+                            self.rate, self.burst = self.base_rate, max(1.0, self.base_rate)
+                            logger.info(f"[HostLimiter] {self.host} back to {self.rate:g} req/s")
                         self.tokens = min(self.burst, self.tokens + (now - self.last) * self.rate)
                         self.last = now
                         if self.tokens >= 1:
@@ -141,13 +149,40 @@ class HostLimiter:
     def pause(self, seconds: float):
         self.paused_until = max(self.paused_until, time.monotonic() + seconds)
 
+    def on_rate_limited(self, seconds: float):
+        """A 429: pause the host, and halve our own rate for an hour (v2.61.0)
+        so a faster cadence can never turn into a refusal storm. One slowdown per
+        30s, so a burst of in-flight 429s counts once; floor a quarter of base."""
+        self.pause(seconds)
+        now = time.monotonic()
+        if now - _PROCESS_START < RATE_SLOWDOWN_GRACE:
+            return
+        if now - self._last_slowdown < RATE_SLOWDOWN_GAP:
+            return
+        self._last_slowdown = now
+        self.slowdowns += 1
+        self.rate = max(self.base_rate / 4, self.rate / 2)
+        self.burst = max(1.0, self.rate)
+        self.tokens = min(self.tokens, self.burst)
+        self.slow_until = now + RATE_SLOWDOWN_SECONDS
+        logger.warning(f"[HostLimiter] {self.host} 429: down to {self.rate:g} req/s for "
+                       f"{RATE_SLOWDOWN_SECONDS // 60:.0f} min")
+
 
 # requests/second and in-flight cap per host, shared across shards and lanes.
 _HOST_LIMITS = {
-    "boards-api.greenhouse.io": (8.0, 6),
+    # v2.61.0: 8/s read all 2,626 Greenhouse boards with 0 refusals; 12/s
+    # brings a warm round to ~220s so the 5-minute cadence fits.
+    "boards-api.greenhouse.io": (12.0, 6),
     "api.lever.co": (6.0, 6),
-    "api.ashbyhq.com": (6.0, 6),
+    "api.ashbyhq.com": (10.0, 6),
 }
+RATE_SLOWDOWN_SECONDS = 3600.0
+RATE_SLOWDOWN_GAP = 30.0
+# The first round after a deploy is cold (no ETags, every board a full 200), and
+# v2.60.0 saw a few 429s there even at 8/s: pause + retry, but no hour-long slowdown.
+RATE_SLOWDOWN_GRACE = 600.0
+_PROCESS_START = time.monotonic()
 _HOST_LIMITERS: dict = {}
 RATE_LIMIT_PAUSE_DEFAULT = 15.0
 RATE_LIMIT_PAUSE_MAX = 120.0
@@ -164,7 +199,7 @@ def _limiter_for(url):
         return None
     lim = _HOST_LIMITERS.get(host)
     if lim is None:
-        lim = _HOST_LIMITERS[host] = HostLimiter(*spec)
+        lim = _HOST_LIMITERS[host] = HostLimiter(*spec, host=host)
     return lim
 
 
@@ -231,7 +266,7 @@ class BoardClient(httpx.AsyncClient):
         if resp.status_code == 429 and lim is not None:
             # Only limited hosts are retried, and never when the host asks for a
             # longer wait than we will pause for (Workable once sent 86,287s).
-            lim.pause(_retry_after_seconds(resp))
+            lim.on_rate_limited(_retry_after_seconds(resp))
             try:
                 asked = float((resp.headers.get("retry-after") or "0").strip())
             except ValueError:
@@ -1610,11 +1645,12 @@ async def _fetch_platform(
                     f"{sweep} counters={dict(client.stats)}")
         if platform == "greenhouse":
             roster = "\n".join(str(c.get("slug", "")) for c in companies)
+            _gl = _HOST_LIMITERS.get("boards-api.greenhouse.io")
             logger.info("[GH-health] %s roster=%s boards=%d unchanged=%d inserted=%d "
-                        "elapsed=%.1fs cache_max_seconds=%s",
+                        "elapsed=%.1fs cache_max_seconds=%s host_rate=%s slowdowns=%s",
                         sweep, _hashlib.sha256(roster.encode()).hexdigest()[:10],
                         len(companies), client.unchanged, _prog["rows"], time.monotonic() - _t0,
-                        client.cache_seconds)
+                        client.cache_seconds, getattr(_gl, "rate", None), getattr(_gl, "slowdowns", None))
         # A platform that sweeps hundreds of boards and inserts nothing is the
         # signature of a silent failure, not a quiet day — fetch_greenhouse once
         # raised NameError on every single item into a per-item debug handler

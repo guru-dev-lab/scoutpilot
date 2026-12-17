@@ -8,8 +8,11 @@ assert a.PLATFORM_CONCURRENCY <= 8, f"per-platform concurrency {a.PLATFORM_CONCU
 def interval(name):
     m = re.search(r'_worker\(\s*f?"%s[^"]*",\s*(\d+)' % re.escape(name), src)
     assert m, f"worker {name} not found"; return int(m.group(1))
-assert interval("ATS-greenhouse") >= 600, "greenhouse sweep every ≥10 min (was 120 s, 0 inserted per sweep)"
-assert interval("ATS-ashby") >= 600 and interval("ATS-lever") >= 600 and interval("ATS-smartrecruiters") >= 600
+# v2.61.0: the per-host limiter (ats_scraper._HOST_LIMITS) now bounds the request
+# rate, so the interval sets freshness, not cost; warm rounds are mostly 304s.
+assert interval("ATS-greenhouse") >= 300, "greenhouse every ≥5 min start to start (limiter caps req/s)"
+assert interval("ATS-ashby") >= 300 and interval("ATS-lever") >= 300 and interval("ATS-smartrecruiters") >= 600
+assert a._HOST_LIMITS["boards-api.greenhouse.io"][0] <= 12, "Greenhouse refused 24-41% of boards when unlimited"
 assert interval("ATS-workday") >= 900
 assert interval("JobSpy") >= 900, "Indeed via JobSpy: 1,000 rows per pass, ~5 new — every 15 min is plenty"
 m = re.search(r'\("ukg", (\d+)\), \("oracle", (\d+)\)', src); assert m and int(m.group(1)) >= 900 and int(m.group(2)) >= 900, "more-platform sweeps ≥15 min"

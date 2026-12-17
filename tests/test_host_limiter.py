@@ -77,6 +77,29 @@ async def rate():
     assert 0.8 <= took <= 2.0, took
 
 
+async def slowdown():
+    lim = a.HostLimiter(rate=12.0, max_inflight=6, host="boards-api.greenhouse.io")
+    lim.on_rate_limited(0.01)
+    assert lim.rate == 12.0 and lim.slowdowns == 0, "no slowdown in the cold round after a deploy"
+    a._PROCESS_START -= a.RATE_SLOWDOWN_GRACE
+    lim.on_rate_limited(0.01)
+    assert lim.rate == 6.0 and lim.slowdowns == 1, "a 429 halves our own rate"
+    lim.on_rate_limited(0.01)
+    assert lim.rate == 6.0 and lim.slowdowns == 1, "in-flight 429s within 30s count once"
+    lim._last_slowdown -= a.RATE_SLOWDOWN_GAP
+    lim.on_rate_limited(0.01)
+    assert lim.rate == 3.0, "a second 429 later halves again"
+    lim._last_slowdown -= a.RATE_SLOWDOWN_GAP
+    lim.on_rate_limited(0.01)
+    assert lim.rate == 3.0, "floor is a quarter of the base rate"
+    assert lim.slow_until > time.monotonic() + 3000, "slow for an hour"
+    lim.slow_until = time.monotonic() - 1
+    await asyncio.sleep(0.02)
+    await lim.acquire(); lim.release()
+    assert lim.rate == 12.0, "back to base after the hour"
+
+
 asyncio.run(check())
 asyncio.run(rate())
-print("OK: shared per-host cap, 429 pause, retry once at end of pass, steady rate")
+asyncio.run(slowdown())
+print("OK: shared per-host cap, 429 pause, retry once at end of pass, steady rate, auto slowdown + recovery")

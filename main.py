@@ -29,9 +29,10 @@ _AI_BAND_HIGH = 75
 # site and i dont like that.. its like easy apply".
 SIGNUP_WALL_SOURCES = ("himalayas", "himalayas_rss", "jobicy", "jobicy_rss")
 
-BUILD_VERSION = "2.60.0"
+BUILD_VERSION = "2.61.0"
 BUILD_DATE = "2026-12-17"
 RECENT_CHANGES = [
+    {"version": "2.61.0", "date": "2026-12-17", "status": "active", "change": "Faster Greenhouse, Ashby and Lever: v2.60.0 proved the polite pace works (all 2,626 Greenhouse boards read each round, 0 refusals), so they are now read every 5 minutes instead of 10 (Greenhouse 12 requests/s, Ashby 10/s, Lever 6/s): a new job there waits about 2.5 minutes on average, 5 at worst. Safety net: if a site starts refusing (HTTP 429), ScoutPilot halves its own pace for an hour on its own (never below a quarter), except in the first 10 minutes after a deploy, when every board is re-read in full. Reviewed by Claude's review agent."},
     {"version": "2.60.0", "date": "2026-12-17", "status": "active", "change": "Greenhouse was refusing us: the v2.59.0 counters showed HTTP 429 on 24-41% of Greenhouse boards each round (four shards started together, ~32 requests in flight, ~2,600 in ten seconds), so a refused board waited for a later round: the 38-minute median. Now one limiter per API host is shared by every sweep (Greenhouse 8 requests/s, 6 in flight; Lever and Ashby 6/6), a 429 pauses the host for its Retry-After (15s default, 2 min cap) and the refused board is read once more at the end of the same pass. Those shard workers now run every 10 minutes start to start, so the slower polite round does not stretch the cadence. Found by Codex's counters, built by Claude, reviewed by Claude's review agent."},
     {"version": "2.59.0", "date": "2026-12-18", "status": "active", "change": "Speed release, written by Codex and reviewed by Claude and its review agent (shared notes): Indeed fast pass every 5 minutes for the last hour (main titles every pass, remote required, pauses 30 minutes after 3 empty passes so a block is never hammered); new jobs are scored ~2 seconds after they land instead of up to a minute; board refresh fixes (bounded catch-up, no repeated heavy refetch, Just Found groups by found time, Found-in-X badge, LinkedIn shown as paused); Workday relative dates (Posted Today / N Days Ago) stored date-only instead of a made-up clock time; debug counts read both time formats; per-request HTTP logs off (Railway was dropping our log lines) and Greenhouse sweeps now log status, cache and shard counters to explain its 38-minute median."},
     {"version": "2.58.1", "date": "2026-12-18", "status": "active", "change": "Freshness meter measures the right thing (agreed with Codex after the first live read): the main view is now jobs POSTED in the last 48h, so it answers how fast fresh jobs are caught. Jobs FOUND in the window stay as a second view with found_late (posted more than 48h before we saw them), which is what dominated v2.58.0: Greenhouse median ~47 days came from old postings at newly added companies. Workday is labelled an estimate (relative Posted N Days Ago)."},
@@ -1228,15 +1229,15 @@ async def lifespan(app: FastAPI):
     # answers unchanged boards with 304/empty so a pass is now cheap anyway.
     for _sh in range(4):
         asyncio.create_task(_worker(
-            f"ATS-greenhouse-{_sh+1}", 600, _make_ats_body("greenhouse", _sh, 4),
+            f"ATS-greenhouse-{_sh+1}", 300, _make_ats_body("greenhouse", _sh, 4),
             start_to_start=True))
     for _sh in range(3):
         asyncio.create_task(_worker(
-            f"ATS-ashby-{_sh+1}", 600, _make_ats_body("ashby", _sh, 3),
+            f"ATS-ashby-{_sh+1}", 300, _make_ats_body("ashby", _sh, 3),
             start_to_start=True))
     for _sh in range(2):
         asyncio.create_task(_worker(
-            f"ATS-lever-{_sh+1}", 600, _make_ats_body("lever", _sh, 2),
+            f"ATS-lever-{_sh+1}", 300, _make_ats_body("lever", _sh, 2),
             start_to_start=True))
     for _sh in range(2):
         asyncio.create_task(_worker(
