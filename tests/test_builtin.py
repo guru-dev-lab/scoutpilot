@@ -1,0 +1,88 @@
+"""Built In source: real cards captured from Railway 17 Dec 2026
+(tests/fixtures/builtin_search.html: BAE x2 normal apply, Cin7 Easy Apply,
+plus the page's JSON-LD ItemList). Run:
+DATABASE_PATH=/tmp/sp/b.db PYTHONPATH=$PWD .venv/bin/python tests/test_builtin.py"""
+import asyncio, os
+from datetime import datetime, timezone, timedelta
+import httpx
+import builtin_source as b
+
+HERE = os.path.dirname(__file__)
+PAGE = open(os.path.join(HERE, "fixtures", "builtin_search.html")).read()
+
+# 1. parse: Easy Apply skipped, fields read
+rows, st = b.parse_page(PAGE, profile_id=7)
+assert st["cards"] == 3 and st["easy_apply"] == 1 and st["unparsed"] == 0, st
+assert len(rows) == 2, [r["title"] for r in rows]
+assert all("Cin7" != r["company_name"] for r in rows), "Easy Apply card leaked"
+by_id = {r["source_url"].rsplit("/", 1)[1]: r for r in rows}
+r = by_id["13615343"]
+assert r["title"] == "Business Intelligence Analyst", r["title"]
+assert r["company_name"] == "BAE Systems, Inc.", r["company_name"]
+assert r["source_url"] == "https://builtin.com/job/business-intelligence-analyst/13615343"
+assert r["source"] == "builtin" and r["is_direct_apply"] is False and r["direct_apply_url"] == ""
+assert r["search_profile_id"] == 7
+assert r["location"].endswith("USA"), r["location"]
+assert r["_posted_label"] == "Yesterday", r["_posted_label"]
+assert r["posted_at"], "posted label not converted"
+assert "Tableau" in r["description"], r["description"][:200]   # JSON-LD summary joined
+r2 = by_id["10631752"]
+assert r2["_workplace_label"] == "Remote or Hybrid", r2["_workplace_label"]
+assert r2["work_type"] in ("remote", "hybrid"), r2["work_type"]
+assert (r2["salary_min"], r2["salary_max"]) == (97000, 165000), (r2["salary_min"], r2["salary_max"])
+assert r2["_posted_label"].startswith("Reposted"), r2["_posted_label"]
+
+# 2. labels
+now = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+iso = lambda s: datetime.fromisoformat(b.posted_from_label(s, now))
+assert iso("2 Hours Ago") == now - timedelta(hours=2)
+assert iso("An Hour Ago") == now - timedelta(hours=1)
+assert iso("Reposted Yesterday") == now - timedelta(days=1)
+assert iso("Reposted 6 Days Ago") == now - timedelta(days=6)
+assert iso("30+ Days Ago") == now - timedelta(days=30)
+assert iso("34 Minutes Ago") == now - timedelta(minutes=34)
+assert b.posted_from_label("Featured", now) == ""
+assert b._salary("85K-100K Annually") == (85000, 100000)
+assert b._salary("40-55 Hourly") == (0, 0)
+assert b.work_type_from_label("Remote", "Austin, TX, USA", "x", "") == ("remote", True)
+assert b.work_type_from_label("Hybrid", "Austin, TX, USA", "x", "") == ("hybrid", False)
+assert b.work_type_from_label("In-Office", "Austin, TX, USA", "x", "") == ("onsite", False)
+# mixed label, nothing in the text -> hybrid, never remote from the label alone
+assert b.work_type_from_label("In-Office or Remote", "Denver, CO, USA", "Analyst", "") == ("hybrid", False)
+
+# 3. rotation covers every term
+terms = ["a", "b", "c", "d", "e", "f", "g"]
+seen = set()
+for cycle in range(1, 4):
+    seen |= set(b.pick_terms(terms, cycle))
+assert seen == set(terms), seen
+
+# 4. scrape: inserts, paging stops on a short page, URL carries the day filter
+calls, got = [], []
+class FakeClient:
+    async def get(self, url):
+        calls.append(url)
+        return httpx.Response(200, text=PAGE)
+
+import database
+async def fake_insert(j):
+    got.append(j); return True
+database.insert_job = fake_insert
+res = asyncio.run(b.scrape_builtin("business intelligence analyst", 3, remote=True, client=FakeClient()))
+assert res["inserted"] == 2 and res["pages"] == 1 and res["easy_apply"] == 1, res
+assert len(calls) == 1 and "/jobs/remote?search=business%20intelligence%20analyst" in calls[0] \
+       and "daysSinceUpdated=1" in calls[0] and "page=1" in calls[0], calls
+assert not any(k.startswith("_") for k in got[0]), "private keys reached insert_job"
+
+# 5. dry run inserts nothing
+got.clear()
+res = asyncio.run(b.scrape_builtin("x", 3, client=FakeClient(), dry_run=True))
+assert not got and len(res["sample"]) == 2, res
+
+# 6. an HTTP error stops the term and is reported
+class Blocked:
+    async def get(self, url):
+        return httpx.Response(403, text="no")
+res = asyncio.run(b.scrape_builtin("x", 3, client=Blocked()))
+assert res["status"] == 403 and res["pages"] == 0 and res["inserted"] == 0, res
+print("OK: Built In parse, Easy Apply skipped, labels, pay, rotation, paging, dry run, errors")

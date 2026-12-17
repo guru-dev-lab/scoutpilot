@@ -29,9 +29,10 @@ _AI_BAND_HIGH = 75
 # site and i dont like that.. its like easy apply".
 SIGNUP_WALL_SOURCES = ("himalayas", "himalayas_rss", "jobicy", "jobicy_rss")
 
-BUILD_VERSION = "2.56.0"
-BUILD_DATE = "2026-10-29"
+BUILD_VERSION = "2.57.0"
+BUILD_DATE = "2026-12-17"
 RECENT_CHANGES = [
+    {"version": "2.57.0", "date": "2026-12-17", "status": "active", "change": "Built In (builtin.com) added, owner's request: fast and steady. Its own worker every 5 minutes reads Built In search pages for jobs posted in the last day (remote board: /jobs/remote), three profile titles per profile per pass, rotating so every title is searched in turn. Cards are server-rendered and answer Railway with plain HTTP 200, no proxy. Easy Apply cards (applied inside Built In) are skipped; the rest keep title, company, location, pay, posted time, the page's own summary and top skills. Rows are board rows (Built In asks name and email before forwarding to the employer), like LinkedIn. A mixed workplace label (Remote or Hybrid) is never called remote from the label alone. Every pass logs one [BuiltIn] pass done line. Dry-run check: /api/debug/builtin-probe?q=."},
     {"version": "2.56.0", "date": "2026-10-29", "status": "active", "change": "Remote and relevance, rules only (no AI). Remote: the employer's own text beats an aggregator's Remote flag at insert and in the boot re-derive (Fidelity Smithfield RI: onsite working model, 100% onsite presence); a title or location saying Remote is only overruled by a sentence about this role, and then becomes hybrid. Relevance reads duties: a title carrying Reporting Analyst whose description is accounting (cost reports, GL, GAAP, reconciliations; at most one data tool) is capped at 22 for data profiles. The board is shared, so jobs anyone applied to stay on it."},
     {"version": "2.55.1", "date": "2026-10-04", "status": "active", "change": "Cost cut, second pass. 12 h after v2.55.0 the box averaged 0.25 vCPU / 1.5 GB (from 1.17 / 5.5) and idled at 0.03; the profiler showed 98% idle, so what was left was bursts: the 6-hourly full re-read of every board (0.7 vCPU peaks) and workers on short clocks. BOARD_PRINT_TTL 6 h -> 24 h (ETag 304s catch real changes in between), Scoring 20 s -> 60 s, Workday-Seed live tenant guessing 3 min -> 1 h, Light + Enrich-ATS 5 -> 15 min, JobSpy/Indeed 15 -> 30 min. Intake stayed 2-15 rows an hour through the night, same as before the cut."},
     {"version": "2.55.0", "date": "2026-10-03", "status": "active", "change": "COST CUT. Measured on Railway: 1.17 vCPU and 5.5 GB around the clock (~$78/mo, 87% of the bill) for 2-22 inserted rows an hour. 58% of CPU was re-downloading every ATS board every 1-3 minutes with full descriptions and inserting nothing; the write lock was held 114 s of every 120 s refusing rows the cheap pre-check let through, one new SQLite connection each; every sweep ran once PER PROFILE so each board was fetched twice. Fixes: (1) BoardClient remembers each board's ETag + content print — Greenhouse, Ashby, Lever and SmartRecruiters answer If-None-Match with 304 and 0 bytes, others match on bytes — and an unchanged board reads as an empty payload of the same shape, so nothing is parsed or inserted; a print older than 6 h is ignored so every board is read in full a few times a day. (2) One sweep per platform shard for ALL profiles (union of terms; _home_profile re-homes). (3) Non-US and cross-source refusals moved before the lock, on one shared reader connection, counted under their real reason. (4) Concurrency 32 -> 8 per platform; cadence greenhouse/ashby/lever/smartrecruiters 10 min, workday + enterprise platforms 15 min, small platforms 20 min, JobSpy 15 min. Sweep-done line now reports unchanged boards. Target: <0.2 vCPU, ~1 GB. Rollback tag known-good-2026-10-03-pre-costcut."},
@@ -987,6 +988,15 @@ async def lifespan(app: FastAPI):
         # profile-correct titles over time (not just the first 8 every run).
         await _for_each_profile(scrape_jobspy_for_profile, _jobspy_cycle["n"])
 
+    async def _builtin_body():
+        from builtin_source import builtin_pass
+        from database import get_enabled_sources
+        if "builtin" not in await get_enabled_sources():
+            return
+        profiles = await get_profiles()
+        if profiles:
+            await builtin_pass(profiles, remote_default=settings.remote_only)
+
     async def _light_body():
         from scraper import scrape_light_for_profile
         await _for_each_profile(scrape_light_for_profile)
@@ -1221,6 +1231,8 @@ async def lifespan(app: FastAPI):
     # cross-source dedup already has those jobs. Polling them 3x/hour instead of
     # 30x frees request budget for the ATS sweep that is actually producing.
     asyncio.create_task(_worker("Light", 900, _light_body))
+    # Built In (v2.57.0): its own fast worker, every 5 minutes, last-day window.
+    asyncio.create_task(_worker("BuiltIn", 300, _builtin_body))
     asyncio.create_task(_worker("JobSpy", 1800, _jobspy_body)) # LinkedIn/Indeed anti-bot: long interval
     # Three parallel LinkedIn workers, one per workplace type. Remote runs
     # most often because it is the filter the board is browsed with.
@@ -3039,6 +3051,15 @@ async def api_ats_pages(
     head = f"# {total} ATS companies (showing {len(rows)} from offset {offset}). name | ats | careers page | json feed\n"
     body = "\n".join(f"{r['name']} | {r['ats']} | {r['page']} | {r['api']}" for r in rows)
     return HTMLResponse(head + body + "\n", media_type="text/plain")
+
+
+@app.get("/api/debug/builtin-probe")
+async def api_builtin_probe(q: str = Query(..., min_length=2, max_length=80),
+                            remote: bool = Query(True), pages: int = Query(1, ge=1, le=3)):
+    """Run the Built In reader for one search with inserts switched off and
+    return what it parsed. Open route: reads public search pages, writes nothing."""
+    from builtin_source import scrape_builtin
+    return await scrape_builtin(q, None, remote=remote, dry_run=True, max_pages=pages)
 
 
 @app.get("/api/debug/ats-probe")
