@@ -836,7 +836,8 @@ let _currentOffset = 0;         // Pagination offset
 const PAGE_SIZE = 50;           // Jobs per page
 let _selectedJob = null;        // Currently previewed job
 let _pendingNewJobs = [];       // New jobs found during auto-refresh
-let _lastKnownFirstId = null;   // For detecting new jobs
+let _feedGeneration = 0;
+let _pollInFlight = false;
 let _isMobile = window.innerWidth < 768;
 
 // ── Profile state ──
@@ -1103,11 +1104,15 @@ function fmtNum(n) {
 // ══════════════════════════════════════════════
 async function loadJobs(append) {
   if (!append) {
+    _feedGeneration++;
+    _pendingNewJobs = [];
+    document.getElementById('newJobsBar').classList.remove('visible');
     _currentOffset = 0;
     _displayedJobIds = new Set();
     _allJobs = [];
   }
 
+  const generation = _feedGeneration;
   var hours = document.getElementById('filterHours').value;
   var relevance = document.getElementById('filterRelevance').value;
   var source = document.getElementById('filterSource').value;
@@ -1170,9 +1175,10 @@ async function loadJobs(append) {
       });
     }
 
+    if (generation !== _feedGeneration) return;
     // Client-side sort
     if (sortVal === 'posted_at:DESC' || sortVal === 'first_seen_at:DESC') {
-      jobs.sort(_cmpNewestFirst);
+      jobs.sort(_feedComparator(sortVal));
     }
 
     // Cross-profile dedup
@@ -1187,7 +1193,7 @@ async function loadJobs(append) {
 
     // Re-sort after dedup
     if (sortVal === 'posted_at:DESC' || sortVal === 'first_seen_at:DESC') {
-      jobs.sort(_cmpNewestFirst);
+      jobs.sort(_feedComparator(sortVal));
     }
 
     if (append) {
@@ -1200,11 +1206,6 @@ async function loadJobs(append) {
     renderJobList(append);
     renderToolbarStats(data.stats || {}, search, searchInfo);
     renderActiveFilters();
-
-    // Track first ID for new-job detection
-    if (_allJobs.length > 0) {
-      _lastKnownFirstId = _allJobs[0].id;
-    }
 
   } catch (e) {
     console.error('Failed to load jobs:', e);
@@ -1583,7 +1584,9 @@ function formatDescription(raw) {
 // Smart Auto-Refresh
 // ══════════════════════════════════════════════
 async function checkForNewJobs() {
-  if (!_lastKnownFirstId) return;
+  if (_pollInFlight) return;
+  const generation = _feedGeneration;
+  _pollInFlight = true;
 
   try {
     var hours = document.getElementById('filterHours').value;
@@ -1596,10 +1599,11 @@ async function checkForNewJobs() {
     var location = (document.getElementById('filterLocation') || {}).value || '';
     var profileId = _selectedProfiles.join(',');
 
+    const [sortBy, sortDir] = document.getElementById('filterSort').value.split(':');
     var params = new URLSearchParams({
-      hours: hours, min_relevance: relevance, min_trust: 0,
-      source: source, work_type: workType, status: status, direct_only: '',
-      sort_by: 'posted_at', sort_dir: 'DESC', search: search, skill: skill,
+      hours: (status === 'saved' || status === 'applied') ? 720 : hours, min_relevance: relevance, min_trust: 0,
+      source: source, work_type: workType, status: status, direct_only: window.SP_DIRECT_ONLY ? '1' : '',
+      sort_by: sortBy, sort_dir: sortDir, search: search, skill: skill,
       limit: 20, offset: 0, profile: profileId,
     });
     if (location) params.set('location', location);
@@ -1616,6 +1620,7 @@ async function checkForNewJobs() {
       return;
     }
     var data = await res.json();
+    if (generation !== _feedGeneration) return;
     var latestJobs = data.jobs || [];
 
     // Find jobs we have not displayed yet
@@ -1642,16 +1647,13 @@ async function checkForNewJobs() {
       renderToolbarStats(data.stats, search, search ? expandSearchQuery(search) : null);
     }
   } catch (e) {
-    // Silent fail for background check
+    // Retry on the next tick.
+  } finally {
+    _pollInFlight = false;
   }
 }
 
 function showNewJobs() {
-  // Merge new jobs, then RE-SORT by true posted time — do not blind-prepend.
-  // A job we just found may have been posted hours ago (e.g. USAJobs/Workday);
-  // prepending by discovery order would wrongly float it to the top. Sorting
-  // keeps the feed in posted-time order: genuinely-new posts rise to the top,
-  // found-late-but-older ones land where they belong.
   if (_pendingNewJobs.length === 0) return;
 
   // Re-check the live-streamed jobs against the filters that are active RIGHT
@@ -1676,8 +1678,7 @@ function showNewJobs() {
 
   _allJobs = _pendingNewJobs.concat(_allJobs);
   _pendingNewJobs = [];
-  _allJobs.sort(_cmpNewestFirst);
-  if (_allJobs.length) _lastKnownFirstId = _allJobs[0].id;
+  _allJobs.sort(_feedComparator(document.getElementById('filterSort').value));
 
   // Hide notification bar
   document.getElementById('newJobsBar').classList.remove('visible');
@@ -2342,6 +2343,18 @@ function getPostedMs(job) {
 
 // Newest-first by true posted time; ties (e.g. same date-only posted day) break
 // by most-recently-found so the feed still moves as we discover same-day jobs.
+function _feedComparator(sort) {
+  switch (sort) {
+    case 'first_seen_at:DESC':
+      return (a,b) => (parseDate(b.first_seen_at) || 0) - (parseDate(a.first_seen_at) || 0)
+        || _cmpNewestFirst(a,b);
+    case 'relevance_score:DESC': return (a,b) => b.relevance_score - a.relevance_score;
+    case 'salary_max:DESC': return (a,b) => (b.salary_max || 0) - (a.salary_max || 0);
+    case 'company_name:ASC': return (a,b) => (a.company_name || '').localeCompare(b.company_name || '');
+    default: return _cmpNewestFirst;
+  }
+}
+
 function _cmpNewestFirst(a, b) {
   var ta = getEffectiveTime(a) || new Date(0);
   var tb = getEffectiveTime(b) || new Date(0);

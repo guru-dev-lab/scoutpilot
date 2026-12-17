@@ -29,9 +29,10 @@ _AI_BAND_HIGH = 75
 # site and i dont like that.. its like easy apply".
 SIGNUP_WALL_SOURCES = ("himalayas", "himalayas_rss", "jobicy", "jobicy_rss")
 
-BUILD_VERSION = "2.57.3"
+BUILD_VERSION = "2.57.4"
 BUILD_DATE = "2026-12-17"
 RECENT_CHANGES = [
+    {"version": "2.57.4", "date": "2026-12-17", "status": "active", "change": "Board fixes found by Codex (patch reviewed by Claude): Just Found now really sorts by when we found the job (the browser re-sorted every view by posted time); the auto-refresh uses the sort, direct-only and saved/applied window the owner picked; an empty board keeps polling instead of stopping forever; stale or overlapping refresh responses are dropped."},
     {"version": "2.57.3", "date": "2026-12-17", "status": "active", "change": "Owner: \"WHY ARE THEY DOWN WHEN YOU JUST FETCHED THEM\". Built In's day labels (Yesterday, N Days Ago) were stored as found-time minus 24h, a made-up clock time, so a Built In job posted yesterday sat ~13h below an Indeed job posted the same day (Indeed dates are date-only and the board ranks them at the next midnight). Day labels are now stored date-only like Indeed's; hour labels stay precise. Boot repair converts the rows already stored."},
     {"version": "2.57.2", "date": "2026-12-17", "status": "active", "change": "Two non-data jobs at 100 on the remote board, owner's report. Data Conversion Analyst (ABC Fitness) on the Data Analyst profile: data conversion and data migration analysts now route to the implementation family, so the fence caps them at 22. Intelligence Analyst (Ideal Innovations) on the Business Intelligence profile: the sanitizer drops Intelligence Analyst from that profile's variants, but the own-variant check still read the raw list, so the title skipped the gate; it now reads the sanitized list. Boot rescore re-judges the board. tests/test_gate_identity.py."},
     {"version": "2.57.1", "date": "2026-12-17", "status": "active", "change": "Built In multi-location cards read the place list from the tooltip instead of storing '5 Locations'."},
