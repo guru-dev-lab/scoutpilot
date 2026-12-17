@@ -51,6 +51,11 @@ JUNK = [
     "Business Development Analyst",
     "Data Center Technician",
     "Business Office Manager",
+    # 17 Dec 2026, owner's remote board: both at 100.
+    "Data Conversion Analyst",   # ABC Fitness, Workday: moves client data into new software
+    "Data Migration Analyst",
+    "Intelligence Analyst",      # Ideal Innovations, UKG: a dropped BI expansion still matched
+    "Senior Intelligence Analyst",
 ]
 REAL = [
     "Business Intelligence (BI) Developer I - QUICKSIGHT",

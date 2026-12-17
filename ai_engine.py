@@ -427,6 +427,10 @@ _ANALYST_DOMAIN_QUALIFIERS: dict[str, str] = {
     # the qualifier names a different job.
     "data entry": "support", "data acquisition": "ops_pm", "annotation": "ops_pm",
     "business development": "sales_cs", "data collection": "ops_pm",
+    # v2.57.2: "Data Conversion Analyst" (ABC Fitness) scored 100 on the remote
+    # Data Analyst board. Conversion / migration analysts move a client's old
+    # records into new software: implementation work, not analysis.
+    "data conversion": "implementation", "data migration": "implementation",
     # technical (non-analytics)
     "security": "security", "soc": "security", "network": "devops_platform",
     "systems": "devops_platform", "infrastructure": "devops_platform",
@@ -785,7 +789,11 @@ def score_relevance_fuzzy(
     _jt = re.sub(r"[^a-z0-9 ]", " ", (job_title or "").lower())
     _jt = " ".join(w for w in _jt.split() if w not in _NOISE_TOKENS)
     _is_own_variant = False
-    for _cand in [target_title] + list(expanded_titles or []):
+    # The SANITIZED list (v2.57.2). The raw one still carried "Intelligence
+    # Analyst", which the sanitizer drops from a BI profile, so a plain
+    # "Intelligence Analyst" (Ideal Innovations) counted as the profile's own
+    # variant, skipped the gate and scored 100.
+    for _cand in [target_title] + clean_expanded:
         _ct2 = re.sub(r"[^a-z0-9 ]", " ", str(_cand).lower())
         _ct2 = " ".join(w for w in _ct2.split() if w not in _NOISE_TOKENS)
         # Exact match only. token_set_ratio scored "analyst" against
