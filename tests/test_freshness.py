@@ -45,3 +45,44 @@ late = fr.compute(rows, since=datetime(2026, 12, 17, 10, 10, tzinfo=timezone.utc
 assert set(late["by_source"]) == {"greenhouse"} and late["by_source"]["greenhouse"]["n"] == 2, late
 
 print("OK: freshness lag, exclusions, percentiles, buckets, ordering, remote, since-deploy cohort")
+
+# v2.58.1: posted-time cohort and found_late (agreed with Codex)
+p = fr.compute(rows, since=datetime(2026, 12, 17, 9, 59, tzinfo=timezone.utc), since_field="posted")
+assert p["by_source"]["greenhouse"]["n"] == 3, p
+f = fr.compute(rows, late_after_min=60)
+assert f["by_source"]["greenhouse"]["found_late"] == 1 and f["by_source"]["ashby"]["found_late"] == 0, f
+assert "workday" in fr.ESTIMATE_NOTES
+
+# the real route, through a real SQLite database (mixed ISO formats)
+import asyncio, os
+os.environ.setdefault("DATABASE_PATH", "/tmp/scoutpilot-test-freshness.db")
+import database, main as app_main
+
+
+async def _route():
+    await database.init_db()
+    db = await database.get_db()
+    try:
+        ins = ("INSERT INTO jobs (title, company_name, source, source_url, posted_at, first_seen_at, hash, "
+               "relevance_score, scored_at, work_type) VALUES ('Data Analyst','c',?,?,?,?,?,90,'x','remote')")
+        await db.execute(ins, ("ashby", "u1", "PLACEHOLDER", "PLACEHOLDER", "h1"))
+        # fresh: posted 10 min ago (ISO with offset + micros), found now
+        await db.execute("UPDATE jobs SET posted_at = strftime('%Y-%m-%dT%H:%M:%f+00:00','now','-10 minutes'), "
+                         "first_seen_at = strftime('%Y-%m-%dT%H:%M:%f+00:00','now') WHERE hash='h1'")
+        # old posting found now (posted 10 days ago, space format)
+        await db.execute(ins, ("greenhouse", "u2", "PLACEHOLDER", "PLACEHOLDER", "h2"))
+        await db.execute("UPDATE jobs SET posted_at = datetime('now','-10 days'), "
+                         "first_seen_at = strftime('%Y-%m-%dT%H:%M:%f+00:00','now') WHERE hash='h2'")
+        await db.commit()
+    finally:
+        await db.close()
+    app_main._FRESHNESS_CACHE.clear()
+    r = await app_main.api_debug_freshness(hours=48, min_relevance=50)
+    assert set(r["posted"]["by_source"]) == {"ashby"}, r["posted"]
+    a = r["posted"]["by_source"]["ashby"]
+    assert a["n"] == 1 and 9.0 <= a["p50_min"] <= 11.0, a
+    assert r["found"]["by_source"]["greenhouse"]["found_late"] == 1, r["found"]
+    assert r["found"]["by_source"]["ashby"]["found_late"] == 0, r["found"]
+
+asyncio.run(_route())
+print("OK: posted cohort, found_late, route through SQLite")

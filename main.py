@@ -29,9 +29,10 @@ _AI_BAND_HIGH = 75
 # site and i dont like that.. its like easy apply".
 SIGNUP_WALL_SOURCES = ("himalayas", "himalayas_rss", "jobicy", "jobicy_rss")
 
-BUILD_VERSION = "2.58.0"
+BUILD_VERSION = "2.58.1"
 BUILD_DATE = "2026-12-17"
 RECENT_CHANGES = [
+    {"version": "2.58.1", "date": "2026-12-18", "status": "active", "change": "Freshness meter measures the right thing (agreed with Codex after the first live read): the main view is now jobs POSTED in the last 48h, so it answers how fast fresh jobs are caught. Jobs FOUND in the window stay as a second view with found_late (posted more than 48h before we saw them), which is what dominated v2.58.0: Greenhouse median ~47 days came from old postings at newly added companies. Workday is labelled an estimate (relative Posted N Days Ago)."},
     {"version": "2.58.0", "date": "2026-12-17", "status": "active", "change": "Freshness meter, the scoreboard for the owner's goal of being among the first 20-30 applicants: GET /api/debug/freshness shows, per source, minutes from the employer posting a job to ScoutPilot first seeing it (median, p90, share found within 5/15/30/60/120 minutes), for relevant jobs found in the last 72h, plus the same view for jobs found since the last deploy. Only minute-precise posted times are measured; date-only, missing, unreadable and future times are counted by reason. Planned with Codex in the shared notes and reviewed by it."},
     {"version": "2.57.4", "date": "2026-12-17", "status": "active", "change": "Board fixes found by Codex (patch reviewed by Claude): Just Found now really sorts by when we found the job (the browser re-sorted every view by posted time); the auto-refresh uses the sort, direct-only and saved/applied window the owner picked; an empty board keeps polling instead of stopping forever; stale or overlapping refresh responses are dropped."},
     {"version": "2.57.3", "date": "2026-12-17", "status": "active", "change": "Owner: \"WHY ARE THEY DOWN WHEN YOU JUST FETCHED THEM\". Built In's day labels (Yesterday, N Days Ago) were stored as found-time minus 24h, a made-up clock time, so a Built In job posted yesterday sat ~13h below an Indeed job posted the same day (Indeed dates are date-only and the board ranks them at the next midnight). Day labels are now stored date-only like Indeed's; hour labels stay precise. Boot repair converts the rows already stored."},
@@ -2494,32 +2495,44 @@ async def api_debug_pipeline():
 
 
 @app.get("/api/debug/freshness")
-async def api_debug_freshness(hours: int = Query(72, ge=1, le=168),
+async def api_debug_freshness(hours: int = Query(48, ge=1, le=168),
                               min_relevance: int = Query(50, ge=0, le=100)):
     """Minutes from the employer posting a job to ScoutPilot first seeing it, per
-    source (v2.58.0). Read-only. Only minute-precise posted times are measured;
-    the rest are counted by reason. since_deploy is the same view for rows found
-    after this process started, so a speed change can be read on its own."""
+    source. Read-only.
+      posted: jobs POSTED in the last `hours` (v2.58.1, agreed with Codex): of
+              fresh jobs we discovered, how fast did we catch them.
+      found:  jobs FOUND in the last `hours`, with found_late = posted more than
+              48h before we found it (roster growth; the board hides those).
+    Only minute-precise posted times are measured; the rest are counted by
+    reason. Postings we never saw cannot be counted. since_deploy views start at
+    this process's start (posted time for `posted`, found time for `found`)."""
     key = (hours, min_relevance)
     hit = _FRESHNESS_CACHE.get(key)
     if hit and time.monotonic() - hit[0] < 60:
         return hit[1]
     from database import get_db
+    base = ("SELECT source, posted_at, first_seen_at, work_type FROM jobs WHERE {cond} "
+            "AND relevance_score >= ? AND scored_at IS NOT NULL AND scored_at != ''")
     db = await get_db()
     try:
-        cur = await db.execute(
-            "SELECT source, posted_at, first_seen_at, work_type FROM jobs "
-            "WHERE datetime(substr(first_seen_at, 1, 19)) >= datetime('now', ?) "
-            "  AND relevance_score >= ? AND scored_at IS NOT NULL AND scored_at != ''",
+        cur = await db.execute(base.format(
+            cond="julianday(posted_at) BETWEEN julianday('now', ?) AND julianday('now')"),
             (f"-{hours} hours", min_relevance))
-        rows = await cur.fetchall()
+        posted_rows = [tuple(r) for r in await cur.fetchall()]
+        cur = await db.execute(base.format(
+            cond="julianday(first_seen_at) >= julianday('now', ?)"),
+            (f"-{hours} hours", min_relevance))
+        found_rows = [tuple(r) for r in await cur.fetchall()]
     finally:
         await db.close()
-    rows = [tuple(r) for r in rows]
+    boot = freshness.BOOT_AT
     out = {"window_hours": hours, "min_relevance": min_relevance,
-           "deployed_at": freshness.BOOT_AT.isoformat(),
-           "all": freshness.compute(rows),
-           "since_deploy": freshness.compute(rows, since=freshness.BOOT_AT)}
+           "deployed_at": boot.isoformat(),
+           "note": "among jobs ScoutPilot discovered; postings it never saw are not counted",
+           "posted": freshness.compute(posted_rows),
+           "posted_since_deploy": freshness.compute(posted_rows, since=boot, since_field="posted"),
+           "found": freshness.compute(found_rows, late_after_min=48 * 60),
+           "found_since_deploy": freshness.compute(found_rows, since=boot, late_after_min=48 * 60)}
     _FRESHNESS_CACHE[key] = (time.monotonic(), out)
     return out
 

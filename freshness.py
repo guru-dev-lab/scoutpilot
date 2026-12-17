@@ -23,6 +23,7 @@ ESTIMATE_NOTES = {
     "greenhouse": "first_published; falls back to updated_at when absent (an edit can look new)",
     "lever": "createdAt: when the posting was created, not when it went public",
     "builtin": "hour labels are precise to the hour; day labels are date-only and excluded",
+    "workday": "postedOn is relative ('Posted 3 Days Ago'), converted to a time: an estimate",
 }
 
 # Sources whose stored posted time is our own scrape time (scraper.py
@@ -64,8 +65,11 @@ def _pct(sorted_vals: list[float], q: float) -> float:
     return round(sorted_vals[i], 1)
 
 
-def _summary(lags: list[float], excluded: dict[str, int]) -> dict:
+def _summary(lags: list[float], excluded: dict[str, int],
+             late_after_min: Optional[float] = None) -> dict:
     out: dict = {"n": len(lags), "excluded": dict(excluded)}
+    if late_after_min is not None:
+        out["found_late"] = sum(1 for v in lags if v > late_after_min)
     if lags:
         s = sorted(lags)
         out["p50_min"] = round(statistics.median(s), 1)
@@ -75,16 +79,18 @@ def _summary(lags: list[float], excluded: dict[str, int]) -> dict:
     return out
 
 
-def compute(rows: Iterable[tuple], since: Optional[datetime] = None) -> dict:
-    """rows: (source, posted_at, first_seen_at, work_type). Rows found before
-    `since` are left out (used for the since-last-deploy cohort)."""
+def compute(rows: Iterable[tuple], since: Optional[datetime] = None,
+            since_field: str = "found", late_after_min: Optional[float] = None) -> dict:
+    """rows: (source, posted_at, first_seen_at, work_type). With `since`, rows whose
+    found time (since_field='found') or posted time ('posted') is earlier are left
+    out: the since-last-deploy view. late_after_min adds a found_late count."""
     per: dict[str, list[float]] = {}
     exc: dict[str, dict[str, int]] = {}
     remote: list[float] = []
     remote_exc: dict[str, int] = {}
     for source, posted_at, first_seen_at, work_type in rows:
         if since is not None:
-            f = _parse(first_seen_at or "")
+            f = _parse((posted_at if since_field == "posted" else first_seen_at) or "")
             if f is None or f < since:
                 continue
         src = source or "?"
@@ -102,13 +108,13 @@ def compute(rows: Iterable[tuple], since: Optional[datetime] = None) -> dict:
         if work_type == "remote" and src not in ESTIMATE_NOTES:
             remote.append(lag)
     sources = sorted(set(per) | set(exc))
-    by_source = {s: _summary(per.get(s, []), exc.get(s, {})) for s in sources}
+    by_source = {s: _summary(per.get(s, []), exc.get(s, {}), late_after_min) for s in sources}
     for s, note in ESTIMATE_NOTES.items():
         if s in by_source:
             by_source[s]["estimate"] = note
     ordered = dict(sorted(by_source.items(),
                           key=lambda kv: (kv[1].get("p50_min", 1e9), -kv[1]["n"])))
-    remote_sum = _summary(remote, remote_exc)
+    remote_sum = _summary(remote, remote_exc, late_after_min)
     remote_sum["note"] = ("measured sources only; " + ", ".join(sorted(ESTIMATE_NOTES))
                           + " are estimates and appear only in by_source")
     return {"by_source": ordered, "remote_all_sources": remote_sum}
