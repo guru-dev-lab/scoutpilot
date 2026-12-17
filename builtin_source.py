@@ -89,7 +89,7 @@ def posted_from_label(label: str, now: Optional[datetime] = None) -> str:
     if s in ("today", "just now", "just posted", "new"):
         return now.isoformat()
     if s == "yesterday":
-        return (now - timedelta(days=1)).isoformat()
+        return _date_only(now - timedelta(days=1))
     m = re.match(r"(\d+)\s*(minute|min|hour|hr|day|week|month)s?\s+ago", s)
     if not m:
         return ""
@@ -98,7 +98,33 @@ def posted_from_label(label: str, now: Optional[datetime] = None) -> str:
              "hour": timedelta(hours=n), "hr": timedelta(hours=n),
              "day": timedelta(days=n), "week": timedelta(weeks=n),
              "month": timedelta(days=30 * n)}[unit]
+    if unit in ("day", "week", "month"):
+        return _date_only(now - delta)
     return (now - delta).isoformat()
+
+
+def _date_only(d: datetime) -> str:
+    """A day-granular label knows the DAY, not the hour. Stored the way Indeed's
+    dates are (T00:00:00), the board ranks it with every other site's same-day
+    posts. Stored as found-time minus 24h it sank ~13h below them (v2.57.3)."""
+    return d.strftime("%Y-%m-%dT00:00:00")
+
+
+def day_label_repair(posted_at: str, first_seen_at: str) -> Optional[str]:
+    """Rows stored before v2.57.3 carry found-time minus N whole days. Return the
+    date-only value for such a row, else None (hour labels stay precise)."""
+    if not posted_at or "T00:00:00" in posted_at:
+        return None
+    try:
+        p = datetime.fromisoformat(posted_at)
+        f = datetime.fromisoformat(first_seen_at)
+    except ValueError:
+        return None
+    gap = (f - p).total_seconds()
+    days = round(gap / 86400)
+    if days >= 1 and abs(gap - days * 86400) < 120:
+        return _date_only(p)
+    return None
 
 
 def _salary(text: str) -> tuple[int, int]:
@@ -286,3 +312,29 @@ async def builtin_pass(profiles: list[dict], remote_default: bool = True) -> dic
     total["seconds"] = round(time.monotonic() - t0, 1)
     logger.info(f"[BuiltIn] pass done {total}")
     return total
+
+
+async def repair_stored_day_labels() -> int:
+    """Boot repair (v2.57.3): Built In rows saved with a 'Yesterday'/'N Days Ago'
+    label before the fix carry found-time minus whole days; store them date-only.
+    Idempotent: a repaired row is already T00:00:00 and is skipped."""
+    from database import get_db, _write_lock
+    db = await get_db()
+    try:
+        cur = await db.execute(
+            "SELECT id, posted_at, first_seen_at FROM jobs WHERE source = 'builtin'")
+        rows = await cur.fetchall()
+    finally:
+        await db.close()
+    fixes = [(v, r[0]) for r in rows
+             if (v := day_label_repair(r[1] or "", r[2] or ""))]
+    if fixes:
+        async with _write_lock():
+            db = await get_db()
+            try:
+                await db.executemany("UPDATE jobs SET posted_at = ? WHERE id = ?", fixes)
+                await db.commit()
+            finally:
+                await db.close()
+    logger.info(f"[BuiltIn] day-label repair: {len(fixes)} of {len(rows)} rows now date-only")
+    return len(fixes)

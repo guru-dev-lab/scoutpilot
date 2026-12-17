@@ -50,9 +50,17 @@ now = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
 iso = lambda s: datetime.fromisoformat(b.posted_from_label(s, now))
 assert iso("2 Hours Ago") == now - timedelta(hours=2)
 assert iso("An Hour Ago") == now - timedelta(hours=1)
-assert iso("Reposted Yesterday") == now - timedelta(days=1)
-assert iso("Reposted 6 Days Ago") == now - timedelta(days=6)
-assert iso("30+ Days Ago") == now - timedelta(days=30)
+# Day-granular labels carry no clock time: stored date-only, like Indeed, so the
+# board ranks them with every other site's "posted yesterday" (owner 17 Dec:
+# "WHY ARE THEY DOWN WHEN YOU JUST FETCHED THEM").
+assert b.posted_from_label("Reposted Yesterday", now) == "2026-12-16T00:00:00"
+assert b.posted_from_label("Reposted 6 Days Ago", now) == "2026-12-11T00:00:00"
+assert b.posted_from_label("30+ Days Ago", now) == "2026-11-17T00:00:00"
+assert b.posted_from_label("2 Weeks Ago", now) == "2026-12-03T00:00:00"
+# repair of rows stored before the fix: posted = found - whole days -> date-only
+assert b.day_label_repair("2026-12-16T13:03:48.1+00:00", "2026-12-17T13:03:48.2+00:00") == "2026-12-16T00:00:00"
+assert b.day_label_repair("2026-12-17T03:52:16+00:00", "2026-12-17T13:52:16+00:00") is None  # "10 Hours Ago" stays precise
+assert b.day_label_repair("2026-12-16T00:00:00", "2026-12-17T13:52:16+00:00") is None       # already date-only
 assert iso("34 Minutes Ago") == now - timedelta(minutes=34)
 assert b.posted_from_label("Featured", now) == ""
 assert b._salary("85K-100K Annually") == (85000, 100000)
@@ -98,4 +106,26 @@ class Blocked:
         return httpx.Response(403, text="no")
 res = asyncio.run(b.scrape_builtin("x", 3, client=Blocked()))
 assert res["status"] == 403 and res["pages"] == 0 and res["inserted"] == 0, res
-print("OK: Built In parse, Easy Apply skipped, labels, pay, rotation, paging, dry run, errors")
+# 6. the boot repair, through the real database (rows saved before v2.57.3)
+async def _repair_case():
+    await database.init_db()
+    db = await database.get_db()
+    try:
+        for jid, posted, seen in ((9001, "2026-12-16T13:03:48.143813+00:00", "2026-12-17T13:03:48.143900+00:00"),
+                                  (9002, "2026-12-17T03:52:16+00:00", "2026-12-17T13:52:16+00:00")):
+            await db.execute("INSERT INTO jobs (id, title, company_name, source, source_url, posted_at, "
+                             "first_seen_at, hash) VALUES (?, 't', 'c', 'builtin', ?, ?, ?, ?)",
+                             (jid, f"https://builtin.com/job/x/{jid}", posted, seen, f"h{jid}"))
+        await db.commit()
+    finally:
+        await db.close()
+    n = await b.repair_stored_day_labels()
+    db = await database.get_db()
+    try:
+        got = dict(await (await db.execute("SELECT id, posted_at FROM jobs WHERE id IN (9001, 9002)")).fetchall())
+    finally:
+        await db.close()
+    assert n == 1 and got[9001] == "2026-12-16T00:00:00" and got[9002] == "2026-12-17T03:52:16+00:00", (n, got)
+    assert await b.repair_stored_day_labels() == 0   # idempotent
+asyncio.run(_repair_case())
+print("OK: Built In parse, Easy Apply skipped, labels, pay, rotation, paging, dry run, errors, day-label repair")

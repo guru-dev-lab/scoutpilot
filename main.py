@@ -29,9 +29,10 @@ _AI_BAND_HIGH = 75
 # site and i dont like that.. its like easy apply".
 SIGNUP_WALL_SOURCES = ("himalayas", "himalayas_rss", "jobicy", "jobicy_rss")
 
-BUILD_VERSION = "2.57.2"
+BUILD_VERSION = "2.57.3"
 BUILD_DATE = "2026-12-17"
 RECENT_CHANGES = [
+    {"version": "2.57.3", "date": "2026-12-17", "status": "active", "change": "Owner: \"WHY ARE THEY DOWN WHEN YOU JUST FETCHED THEM\". Built In's day labels (Yesterday, N Days Ago) were stored as found-time minus 24h, a made-up clock time, so a Built In job posted yesterday sat ~13h below an Indeed job posted the same day (Indeed dates are date-only and the board ranks them at the next midnight). Day labels are now stored date-only like Indeed's; hour labels stay precise. Boot repair converts the rows already stored."},
     {"version": "2.57.2", "date": "2026-12-17", "status": "active", "change": "Two non-data jobs at 100 on the remote board, owner's report. Data Conversion Analyst (ABC Fitness) on the Data Analyst profile: data conversion and data migration analysts now route to the implementation family, so the fence caps them at 22. Intelligence Analyst (Ideal Innovations) on the Business Intelligence profile: the sanitizer drops Intelligence Analyst from that profile's variants, but the own-variant check still read the raw list, so the title skipped the gate; it now reads the sanitized list. Boot rescore re-judges the board. tests/test_gate_identity.py."},
     {"version": "2.57.1", "date": "2026-12-17", "status": "active", "change": "Built In multi-location cards read the place list from the tooltip instead of storing '5 Locations'."},
     {"version": "2.57.0", "date": "2026-12-17", "status": "active", "change": "Built In (builtin.com) added, owner's request: fast and steady. Its own worker every 5 minutes reads Built In search pages for jobs posted in the last day (remote board: /jobs/remote), three profile titles per profile per pass, rotating so every title is searched in turn. Cards are server-rendered and answer Railway with plain HTTP 200, no proxy. Easy Apply cards (applied inside Built In) are skipped; the rest keep title, company, location, pay, posted time, the page's own summary and top skills. Rows are board rows (Built In asks name and email before forwarding to the employer), like LinkedIn. A mixed workplace label (Remote or Hybrid) is never called remote from the label alone. Every pass logs one [BuiltIn] pass done line. Dry-run check: /api/debug/builtin-probe?q=."},
@@ -1314,6 +1315,8 @@ async def lifespan(app: FastAPI):
     # hidden; scanning the visible head is both sufficient and ~5x cheaper.
     # Fuzzy only — no AI calls, no tokens. Runs as a task so it never delays boot.
     asyncio.create_task(_rescore_visible_backfill())
+    from builtin_source import repair_stored_day_labels
+    asyncio.create_task(repair_stored_day_labels())
     logger.info("[Workers] Launched 10 workers — 5 ATS platforms + Light + JobSpy + Scoring + Discovery + Discovery-Workday")
 
     # Keep deep sweep and cleanup on scheduler
