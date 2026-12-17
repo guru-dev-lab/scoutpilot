@@ -53,6 +53,17 @@ def _icon_value(card: str, icon: str) -> str:
     return _html.unescape(m.group(1)).strip() if m else ""
 
 
+def _multi_locations(card: str) -> list[str]:
+    """Places from the 'N Locations' tooltip: data-bs-title holds escaped
+    <div class='text-truncate'>Maryland, USA</div>... (seen 17 Dec)."""
+    i = card.find("fa-location-dot")
+    m = re.search(r'aria-label="Job locations"[^>]*?data-bs-title="([^"]*)"', card[i:] if i >= 0 else card)
+    if not m:
+        return []
+    inner = _html.unescape(m.group(1))
+    return [_html.unescape(p).strip() for p in re.findall(r"<div[^>]*>([^<]+)</div>", inner) if p.strip()]
+
+
 def _summaries(page: str) -> dict[str, str]:
     """job URL -> summary, from the page's JSON-LD ItemList."""
     out: dict[str, str] = {}
@@ -148,6 +159,11 @@ def parse_page(page: str, profile_id: Optional[int] = None) -> tuple[list[dict],
         posted_label = _html.unescape(clock.group(1)).strip() if clock else ""
         workplace = _icon_value(card, "fa-house-building")
         location = _icon_value(card, "fa-location-dot")
+        if re.fullmatch(r"\d+ Locations?", location):
+            # "5 Locations": the places are in the tooltip next to it.
+            places = _multi_locations(card)
+            if places:
+                location = "; ".join(places)
         pay = _icon_value(card, "fa-sack-dollar")
         level = _icon_value(card, "fa-trophy")
         skills = list(dict.fromkeys(_html.unescape(x).strip() for x in _SKILL.findall(card)))

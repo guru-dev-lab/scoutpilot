@@ -32,6 +32,19 @@ assert r2["work_type"] in ("remote", "hybrid"), r2["work_type"]
 assert (r2["salary_min"], r2["salary_max"]) == (97000, 165000), (r2["salary_min"], r2["salary_max"])
 assert r2["_posted_label"].startswith("Reposted"), r2["_posted_label"]
 
+# 1b. "5 Locations" -> the places in the tooltip (real markup, 17 Dec)
+MULTI = ('<div id="job-card-999" data-id="job-card">'
+         '<a href="/company/x" data-id="company-title" class="a"><span>Acme</span></a>'
+         '<a href="/job/data-analyst/999" target="_blank" data-id="job-card-title" class="b">Data Analyst</a>'
+         '<span class="c"><i class="fa-regular fa-clock fs-xs"></i>2 Hours Ago</span>'
+         '<div class="d-flex"><div class="e"><i class="fa-regular fa-location-dot fs-xs text-pretty-blue"></i></div>\n'
+         '<div><span class="font-barlow text-gray-04 text-decoration-underline z-1 cursor-pointer" data-bs-toggle="tooltip" '
+         'data-bs-placement="bottom" data-bs-html="true" role="tooltip" aria-label="Job locations" data-bs-title="'
+         '&lt;div class=&#x27;text-truncate&#x27;&gt;Maryland, USA&lt;/div&gt;&lt;div class=&#x27;text-truncate&#x27;&gt;'
+         'Wilmington (Delaware), DE, USA&lt;/div&gt;">2 Locations\n   </span></div></div></div>')
+mrows, _ = b.parse_page(MULTI)
+assert mrows and mrows[0]["location"] == "Maryland, USA; Wilmington (Delaware), DE, USA", mrows[0]["location"]
+
 # 2. labels
 now = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
 iso = lambda s: datetime.fromisoformat(b.posted_from_label(s, now))
