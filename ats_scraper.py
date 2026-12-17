@@ -44,6 +44,7 @@ COMPANIES_FILE = Path(__file__).parent / "sources" / "ats_companies.json"
 # rotation). Only Workday rotates, because its WAF rate-limits aggressively and
 # we share the IP with discovery — so we spread its companies over a few runs.
 ROTATION_BUCKETS = 1  # default for any platform not listed below
+ROTATION_SLOT_SECONDS = 900  # = the Workday worker's start-to-start interval
 _PLATFORM_BUCKETS = {
     "greenhouse": 1,       # public API, no rotation — scrape all every run
     "ashby": 1,
@@ -176,9 +177,10 @@ class HostLimiter:
 
 # requests/second and in-flight cap per host, shared across shards and lanes.
 _HOST_LIMITS = {
-    # v2.61.0: 8/s read all 2,626 Greenhouse boards with 0 refusals; 12/s
-    # brings a warm round to ~220s so the 5-minute cadence fits.
-    "boards-api.greenhouse.io": (12.0, 6),
+    # Greenhouse measured live 17 Dec: 8/s = 0 refusals for an hour; 12/s and
+    # 9/s both drew 429 bursts within minutes (limit looks like ~500/min). Cap
+    # at the proven 8/s: a warm round is ~330s, so rounds start every ~6 min.
+    "boards-api.greenhouse.io": (8.0, 6),
     "api.lever.co": (6.0, 6),
     "api.ashbyhq.com": (10.0, 6),
 }
@@ -232,6 +234,11 @@ class BoardClient(httpx.AsyncClient):
     def _observe_response(self, resp: httpx.Response):
         self.stats[str(resp.status_code)] += 1
         self.stats["bytes"] += resp.num_bytes_downloaded
+        if resp.status_code == 429:
+            ra = (resp.headers.get("retry-after") or "").strip()
+            self.stats["429_retry_after" if ra else "429_no_retry_after"] += 1
+            if ra.isdigit():
+                self.cache_seconds["retry-after"] = max(int(ra), self.cache_seconds.get("retry-after", 0))
         if resp.status_code not in (200, 304):
             return
         # Capture aggregate cache evidence only, never URLs or response bodies.
@@ -328,6 +335,37 @@ def no_cookie_jar():
 WORKDAY_QUERIES = 4
 WORKDAY_PAGES_PER_QUERY = 5
 
+# v2.62.0 Workday cool-down. Measured on Railway 17 Dec: each sweep sent ~2,240
+# requests and got ~1,800 HTTP 429; 113 of 135 refused tenants were refused on
+# all 4 searches, and a single request to a refused tenant minutes after the
+# sweep was still 429 while other tenants on the same wd cluster answered 200.
+# So the block is per tenant and every hourly visit (4 searches, up to 5 pages
+# each, back to back) renewed it. Now: one request per tenant at a time, spaced
+# WORKDAY_GAP_SECONDS; a 429 stops that tenant for this sweep and rests it
+# (90 min, doubling to 6 h, cleared by a 200) so the block can expire.
+WORKDAY_GAP_SECONDS = 1.0
+WORKDAY_COOLDOWN_FIRST = 90 * 60.0
+WORKDAY_COOLDOWN_MAX = 6 * 3600.0
+_WD_COOLDOWN: dict = {}   # tenant host -> {"until": monotonic, "strikes": int}
+
+
+def _wd_resting(host: str) -> bool:
+    st = _WD_COOLDOWN.get(host)
+    return bool(st) and time.monotonic() < st["until"]
+
+
+def _wd_refused(host: str, retry_after: float = 0.0) -> float:
+    st = _WD_COOLDOWN.setdefault(host, {"until": 0.0, "strikes": 0})
+    rest = min(WORKDAY_COOLDOWN_MAX, WORKDAY_COOLDOWN_FIRST * (2 ** st["strikes"]))
+    rest = max(rest, min(retry_after, WORKDAY_COOLDOWN_MAX))
+    st["strikes"] += 1
+    st["until"] = time.monotonic() + rest
+    return rest
+
+
+def _wd_answered(host: str):
+    _WD_COOLDOWN.pop(host, None)
+
 # Per-platform overrides. Workable/Recruitee/Breezy sit behind Cloudflare and
 # rate-limit far more aggressively than the open Greenhouse/Lever/Ashby APIs —
 # Workable returned `retry-after: 86287` (24h) after roughly 40 quick requests.
@@ -340,6 +378,9 @@ _PLATFORM_CONCURRENCY = {
     # hammering one site; keep them modest. iCIMS and Jobvite are rendered HTML.
     "ukg": 6, "oracle": 6, "adp": 6, "rippling": 8, "bamboohr": 6,
     "jobvite": 4, "icims": 4, "jazzhr": 4,
+    # v2.62.0: Workday requests are spaced 1s per tenant inside the slot, so
+    # 16 tenants at once is still ~8 req/s overall (today's rate was ~10/s).
+    "workday": 16,
 }
 
 # Platforms to route through the residential proxy when one is configured, so a
@@ -574,7 +615,10 @@ def get_rotation_slice(companies: list[dict], cycle_number: int, platform: str) 
     buckets = _PLATFORM_BUCKETS.get(platform, ROTATION_BUCKETS)
     if buckets <= 1:
         return platform_companies
-    bucket_idx = cycle_number % buckets
+    # v2.62.0: by the clock, not the cycle count. The count restarts at 0 on
+    # every deploy, so a night of deploys kept sweeping the same first quarter
+    # of Workday (and kept renewing its blocks) while the rest went unread.
+    bucket_idx = int(time.time() // ROTATION_SLOT_SECONDS) % buckets
     return [c for i, c in enumerate(platform_companies) if i % buckets == bucket_idx]
 
 
@@ -991,18 +1035,41 @@ async def fetch_workday(
     queries = [t for t in (search_terms or []) if t.strip()][:WORKDAY_QUERIES] or [""]
     postings_raw: list[dict] = []
     seen_paths: set = set()
+    wd_host = httpx.URL(list_url).host
+    stats = getattr(client, "stats", None)
+    if _wd_resting(wd_host):
+        if stats is not None:
+            stats["wd_resting"] += 1
+        return []
+    sent = 0
+    refused = False
     try:
         for q in queries:
             for offset in range(0, WORKDAY_PAGES_PER_QUERY * 20, 20):
+                if sent:
+                    await asyncio.sleep(WORKDAY_GAP_SECONDS)
+                sent += 1
                 resp = await client.post(
                     list_url,
                     json={"appliedFacets": {}, "limit": 20, "offset": offset,
                           "searchText": q},
                 )
+                if resp.status_code == 429:
+                    try:
+                        ra = float((resp.headers.get("retry-after") or "0").strip())
+                    except (ValueError, AttributeError):
+                        ra = 0.0
+                    rest = _wd_refused(wd_host, ra)
+                    if stats is not None:
+                        stats["wd_rested"] += 1
+                    logger.warning(f"[Workday:{slug}] HTTP 429 q={q!r}: resting {rest / 60:.0f} min")
+                    refused = True
+                    break
                 if resp.status_code != 200:
                     if offset == 0:
                         logger.warning(f"[Workday:{slug}] HTTP {resp.status_code} q={q!r}")
                     break
+                _wd_answered(wd_host)
                 batch = resp.json().get("jobPostings", []) or []
                 hits = 0
                 for p in batch:
@@ -1016,6 +1083,8 @@ async def fetch_workday(
                 # rest of this query's results are other professions.
                 if len(batch) < 20 or hits == 0:
                     break
+            if refused:
+                break
     except Exception as e:
         logger.warning(f"[Workday:{slug}] fetch error: {e}")
         if not postings_raw:

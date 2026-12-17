@@ -29,9 +29,10 @@ _AI_BAND_HIGH = 75
 # site and i dont like that.. its like easy apply".
 SIGNUP_WALL_SOURCES = ("himalayas", "himalayas_rss", "jobicy", "jobicy_rss")
 
-BUILD_VERSION = "2.61.1"
+BUILD_VERSION = "2.62.0"
 BUILD_DATE = "2026-12-17"
 RECENT_CHANGES = [
+    {"version": "2.62.0", "date": "2026-12-18", "status": "active", "change": "Workday was refusing us: each sweep sent about 2,240 requests and got about 1,800 HTTP 429, so most big-employer Workday boards were never read. The block is per company (one company refused while another on the same Workday cluster answered), and our hourly visit of 4 searches back to back kept renewing it. Now each company gets one request at a time, a second apart; a refusal stops that company for the sweep and rests it 90 minutes (doubling up to 6 hours, cleared the moment it answers) so the block can expire. Workday rotation now follows the clock, so a deploy no longer restarts at the same first quarter of companies. Greenhouse pace capped at the proven 8 requests/s: the self-tuning pace showed 12/s and 9/s both get refused within minutes, while 8/s ran an hour clean."},
     {"version": "2.61.1", "date": "2026-12-18", "status": "active", "change": "Greenhouse pace now finds its own limit. Live: 8 requests/s had 0 refusals, 12/s had 11 (all re-read, nothing missed), and halving to 6/s for an hour made rounds slower than needed. Now a refusal slows us to 75% and every clean 10 minutes adds 1 request/s back (cap 12, floor 3), so the pace settles just under what Greenhouse allows and rounds stay as short as it permits."},
     {"version": "2.61.0", "date": "2026-12-17", "status": "active", "change": "Faster Greenhouse, Ashby and Lever: v2.60.0 proved the polite pace works (all 2,626 Greenhouse boards read each round, 0 refusals), so they are now read every 5 minutes instead of 10 (Greenhouse 12 requests/s, Ashby 10/s, Lever 6/s): a new job there waits about 2.5 minutes on average, 5 at worst. Safety net: if a site starts refusing (HTTP 429), ScoutPilot halves its own pace for an hour on its own (never below a quarter), except in the first 10 minutes after a deploy, when every board is re-read in full. Reviewed by Claude's review agent."},
     {"version": "2.60.0", "date": "2026-12-17", "status": "active", "change": "Greenhouse was refusing us: the v2.59.0 counters showed HTTP 429 on 24-41% of Greenhouse boards each round (four shards started together, ~32 requests in flight, ~2,600 in ten seconds), so a refused board waited for a later round: the 38-minute median. Now one limiter per API host is shared by every sweep (Greenhouse 8 requests/s, 6 in flight; Lever and Ashby 6/6), a 429 pauses the host for its Retry-After (15s default, 2 min cap) and the refused board is read once more at the end of the same pass. Those shard workers now run every 10 minutes start to start, so the slower polite round does not stretch the cadence. Found by Codex's counters, built by Claude, reviewed by Claude's review agent."},
@@ -1244,7 +1245,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_worker(
             f"ATS-smartrecruiters-{_sh+1}", 600,
             _make_ats_body("smartrecruiters", _sh, 2)))
-    asyncio.create_task(_worker("ATS-workday", 900, _make_ats_body("workday")))           # rotates (buckets=4), WAF-sensitive
+    asyncio.create_task(_worker("ATS-workday", 900, _make_ats_body("workday"), start_to_start=True))           # rotates (buckets=4), WAF-sensitive
     # Cloudflare-fronted platforms: low concurrency + long intervals. Workable
     # answered ~40 quick probes with a 24-hour 429 ban, so these are swept
     # gently (and via the residential proxy when one is configured).

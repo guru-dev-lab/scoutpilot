@@ -3,7 +3,11 @@ query, not read the first 100 postings. Run:
 DATABASE_PATH=/tmp/wd.db PYTHONPATH=$PWD .venv/bin/python tests/test_workday_search.py
 """
 import asyncio
+import time
+from unittest.mock import patch
 import ats_scraper as a
+
+a.WORKDAY_GAP_SECONDS = 0
 
 # A 2,000-posting board: 1,900 unrelated jobs first, then 100 data analyst jobs.
 BOARD = ([{"title": f"Trade Sales Representative {i}", "externalPath": f"/job/x/{i}",
@@ -54,3 +58,57 @@ for label in ("Posted Yesterday", "Posted 2 days ago", "Posted 30+ Days Ago"):
     assert a._workday_posted_at(label).endswith("T00:00:00")
 assert a._workday_posted_at("2026-12-17T11:42:00Z") == "2026-12-17T11:42:00Z"
 assert a._workday_posted_at("") == ""
+
+
+# v2.62.0: a 429 stops the tenant for this sweep and rests it; a resting tenant
+# gets no request at all; a 200 later clears the strikes.
+class Refusing(FakeClient):
+    def __init__(self, codes):
+        super().__init__(); self.codes = list(codes); self.stats = __import__("collections").Counter()
+    async def post(self, url, json):
+        self.calls.append(json)
+        code = self.codes.pop(0) if self.codes else 200
+        r = FakeResp({"total": 0, "jobPostings": []}); r.status_code = code; r.headers = {}
+        return r
+
+host = "abbott.wd5.myworkdayjobs.com"
+a._WD_COOLDOWN.clear()
+c1 = Refusing([429])
+assert asyncio.run(a.fetch_workday(c1, company, 1, ["Data Analyst", "BI Analyst"])) == []
+assert len(c1.calls) == 1, f"a 429 stops the other searches: {len(c1.calls)} calls"
+assert c1.stats["wd_rested"] == 1
+st = a._WD_COOLDOWN[host]
+assert st["strikes"] == 1 and st["until"] - time.monotonic() > a.WORKDAY_COOLDOWN_FIRST - 5
+c2 = Refusing([])
+asyncio.run(a.fetch_workday(c2, company, 1, ["Data Analyst"]))
+assert c2.calls == [] and c2.stats["wd_resting"] == 1, "resting tenant gets no request"
+st["until"] = 0
+c3 = Refusing([429])
+asyncio.run(a.fetch_workday(c3, company, 1, ["Data Analyst"]))
+assert a._WD_COOLDOWN[host]["until"] - time.monotonic() > 2 * a.WORKDAY_COOLDOWN_FIRST - 5, "rest doubles"
+for _ in range(6):
+    a._WD_COOLDOWN[host]["until"] = 0
+    asyncio.run(a.fetch_workday(Refusing([429]), company, 1, ["Data Analyst"]))
+assert a._WD_COOLDOWN[host]["until"] - time.monotonic() <= a.WORKDAY_COOLDOWN_MAX + 1, "rest capped at 6 h"
+a._WD_COOLDOWN[host]["until"] = 0
+asyncio.run(a.fetch_workday(Refusing([]), company, 1, ["Data Analyst"]))
+assert host not in a._WD_COOLDOWN, "a 200 clears the strikes"
+
+# spacing: requests to one tenant are WORKDAY_GAP_SECONDS apart
+a.WORKDAY_GAP_SECONDS = 0.05
+t0 = time.monotonic()
+cs = FakeClient()
+asyncio.run(a.fetch_workday(cs, company, 1, ["Data Analyst", "BI Analyst"]))
+assert time.monotonic() - t0 >= 0.05 * (len(cs.calls) - 1) * 0.9, "requests spaced"
+a.WORKDAY_GAP_SECONDS = 0
+
+# rotation by the clock: four consecutive 15-min slots cover all four buckets,
+# whatever the cycle count (it restarts at 0 on every deploy).
+cos = [{"ats": "workday", "slug": f"t{i}"} for i in range(8)]
+seen = set()
+for k in range(4):
+    with patch.object(a.time, "time", return_value=1_800_000_000 + k * a.ROTATION_SLOT_SECONDS):
+        seen.update(c["slug"] for c in a.get_rotation_slice(cos, 0, "workday"))
+assert len(seen) == 8, seen
+assert len(a.get_rotation_slice(cos, 0, "greenhouse")) == 0
+print("OK: Workday 429 stops + rests the tenant (90 min doubling to 6 h), 200 clears, spaced requests, clock rotation")
