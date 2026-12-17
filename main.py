@@ -3115,7 +3115,7 @@ async def api_http_probe(url: str = Query(...), method: str = Query("GET"),
     allowed = ("workable.com", "dayforcehcm.com", "paylocity.com", "successfactors.com",
                "taleo.net", "applytojob.com", "jazzhr.com", "teamtailor.com",
                "pinpointhq.com", "paycomonline.net", "bamboohr.com", "myworkdayjobs.com",
-               "governmentjobs.com", "avature.net")
+               "governmentjobs.com", "avature.net", "builtin.com")
     if url[:8] != "https://" or not any(host == a or host.endswith("." + a) for a in allowed):
         return JSONResponse({"error": "host not allowed"}, status_code=400)
     async with httpx.AsyncClient(timeout=20, cookies=no_cookie_jar(), follow_redirects=True,
