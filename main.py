@@ -29,9 +29,10 @@ _AI_BAND_HIGH = 75
 # site and i dont like that.. its like easy apply".
 SIGNUP_WALL_SOURCES = ("himalayas", "himalayas_rss", "jobicy", "jobicy_rss")
 
-BUILD_VERSION = "2.62.0"
+BUILD_VERSION = "2.63.0"
 BUILD_DATE = "2026-12-17"
 RECENT_CHANGES = [
+    {"version": "2.63.0", "date": "2026-12-18", "status": "active", "change": "Owner: jobs older than 3 days are deleted outright (the table held 36,267 rows while the board shows 2 days). A job now goes when it was POSTED or FOUND more than 3 days ago (date-only postings count from the end of that day); saved and applied jobs are always kept. A posting older than 3 days is refused at insert, so a company board that still lists it cannot bring it back as new on the next sweep. The cleanup already runs hourly. The 12-hour Indeed deep pass now asks for 3 days, not 7, and the board Time filter drops the 7- and 30-day options."},
     {"version": "2.62.0", "date": "2026-12-18", "status": "active", "change": "Workday was refusing us: each sweep sent about 2,240 requests and got about 1,800 HTTP 429, so most big-employer Workday boards were never read. The block is per company (one company refused while another on the same Workday cluster answered), and our hourly visit of 4 searches back to back kept renewing it. Now each company gets one request at a time, a second apart; a refusal stops that company for the sweep and rests it 90 minutes (doubling up to 6 hours, cleared the moment it answers) so the block can expire. Workday rotation now follows the clock, so a deploy no longer restarts at the same first quarter of companies. Greenhouse pace capped at the proven 8 requests/s: the self-tuning pace showed 12/s and 9/s both get refused within minutes, while 8/s ran an hour clean."},
     {"version": "2.61.1", "date": "2026-12-18", "status": "active", "change": "Greenhouse pace now finds its own limit. Live: 8 requests/s had 0 refusals, 12/s had 11 (all re-read, nothing missed), and halving to 6/s for an hour made rounds slower than needed. Now a refusal slows us to 75% and every clean 10 minutes adds 1 request/s back (cap 12, floor 3), so the pace settles just under what Greenhouse allows and rounds stay as short as it permits."},
     {"version": "2.61.0", "date": "2026-12-17", "status": "active", "change": "Faster Greenhouse, Ashby and Lever: v2.60.0 proved the polite pace works (all 2,626 Greenhouse boards read each round, 0 refusals), so they are now read every 5 minutes instead of 10 (Greenhouse 12 requests/s, Ashby 10/s, Lever 6/s): a new job there waits about 2.5 minutes on average, 5 at worst. Safety net: if a site starts refusing (HTTP 429), ScoutPilot halves its own pace for an hour on its own (never below a quarter), except in the first 10 minutes after a deploy, when every board is re-read in full. Reviewed by Claude's review agent."},
@@ -506,7 +507,7 @@ async def scheduled_deep_sweep():
                             search_term=term,
                             location=loc,
                             results_wanted=150,
-                            hours_old=168,  # 7 days
+                            hours_old=72,  # 3 days = retention (v2.63.0)
                             profile_id=profile_id,
                         )
                         total_new += len(new_jobs)

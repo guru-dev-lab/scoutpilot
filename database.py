@@ -6,7 +6,7 @@ import json
 import os
 import re
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from rapidfuzz import fuzz
 from config import settings
@@ -663,6 +663,8 @@ async def wait_for_scoring(interval: float) -> None:
 
 async def insert_job(job_data: dict) -> bool:
     """Insert a job if it doesn't already exist. Serialised against other writers."""
+    if posted_too_old(job_data.get("posted_at")):
+        return _reject("posted_over_retention")
     why = await _already_have(job_data)
     if why:
         return _reject(why)   # refused before the lock, counted under its real reason
@@ -1402,7 +1404,7 @@ async def purge_inactive_profiles() -> list[dict]:
 # Hot board, not a backlog: anything older than this is deleted outright. There
 # is no archive step any more — copying rows to jobs_archive only moved the disk
 # cost instead of releasing it.
-RETENTION_DAYS = 7  # owner, 24 Sep: keep a week; the board itself shows the fresh 2 days
+RETENTION_DAYS = 3  # owner, 18 Dec: "more than 3 days... completely delete them" (36k rows, board shows 2 days)
 # Kept as aliases so any older caller/import keeps working.
 ARCHIVE_AFTER_DAYS = RETENTION_DAYS
 PURGE_AFTER_DAYS = RETENTION_DAYS
@@ -1453,6 +1455,38 @@ async def init_archive_table():
         await db.close()
 
 
+# A row is stale when it was FOUND, or POSTED, more than RETENTION_DAYS ago.
+# Date-only posted values (T00:00:00 or a bare date) count from the END of that
+# day, as the board does. Unreadable posted values give NULL, so only the
+# found-date clause applies to them.
+_STALE_SQL = (
+    "julianday(first_seen_at) < julianday('now', ?) OR "
+    "(CASE WHEN posted_at LIKE '%T00:00:00%' OR length(posted_at) = 10 "
+    "      THEN julianday(substr(posted_at, 1, 10), '+1 day') "
+    "      ELSE julianday(posted_at) END) < julianday('now', ?)"
+)
+
+
+def posted_too_old(posted_at, now=None) -> bool:
+    """True when a posting is older than RETENTION_DAYS (v2.63.0 insert gate).
+    The cleanup deletes such rows, and a board that still lists them would
+    otherwise re-insert them as new on every sweep. Unknown/unreadable -> False."""
+    raw = (posted_at or "").strip()
+    if not raw:
+        return False
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw) or "T00:00:00" in raw:
+            dt = datetime.strptime(raw[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc) + timedelta(days=1)
+        else:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return False
+    now = now or datetime.now(timezone.utc)
+    return now - dt > timedelta(days=RETENTION_DAYS)
+
+
 async def cleanup_old_jobs() -> dict:
     """Serialised against the other writers — see _write_lock()."""
     async with _write_lock():
@@ -1460,7 +1494,10 @@ async def cleanup_old_jobs() -> dict:
 
 
 async def _cleanup_old_jobs_unlocked() -> dict:
-    """Delete jobs older than RETENTION_DAYS. No archive step.
+    """Delete jobs older than RETENTION_DAYS, by POSTED date or by when we found
+    it, whichever is older (v2.63.0; was found-date only, so a 30-day-old posting
+    found yesterday stayed a week). Date-only postings get the board's +1 day.
+    No archive step.
 
     Jobs the user has SAVED or APPLIED to are never deleted — losing an
     application history to a disk cleanup would be far worse than the few KB it
@@ -1471,19 +1508,13 @@ async def _cleanup_old_jobs_unlocked() -> dict:
         cutoff = f"-{RETENTION_DAYS} days"
         keep = ("saved", "applied")
 
-        cur = await db.execute(
-            "SELECT COUNT(*) FROM jobs WHERE first_seen_at < datetime('now', ?) "
-            "AND status NOT IN (?, ?)",
-            (cutoff, *keep),
-        )
+        where = (f"status NOT IN (?, ?) AND ({_STALE_SQL})")
+        args = (*keep, cutoff, cutoff)
+        cur = await db.execute(f"SELECT COUNT(*) FROM jobs WHERE {where}", args)
         stale = (await cur.fetchone())[0]
 
         if stale:
-            await db.execute(
-                "DELETE FROM jobs WHERE first_seen_at < datetime('now', ?) "
-                "AND status NOT IN (?, ?)",
-                (cutoff, *keep),
-            )
+            await db.execute(f"DELETE FROM jobs WHERE {where}", args)
 
         # Drain anything the old archive-then-purge flow left behind.
         leftover = 0
