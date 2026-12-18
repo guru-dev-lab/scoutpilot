@@ -1071,8 +1071,15 @@ async def scrape_linkedin_guest(
     pages: int = 12,
     days: int = 7,
     work_type: Optional[str] = None,
+    seconds: Optional[int] = None,
+    strict: Optional[dict] = None,
 ) -> list[dict]:
     """Read LinkedIn's public guest job feed directly — no JobSpy, no login.
+
+    v2.64.0 free mode (no proxy): ``seconds`` narrows the posted window (3600 =
+    last hour) and ``strict`` is a stats Counter: no retry on 429, and the first
+    sign of a block (non-200, or a redirect off the guest endpoint) is recorded
+    in strict["blocked"] and ends the search, so the caller can rest LinkedIn.
 
     Why this exists: JobSpy fetches a full description page per job (~200KB
     each), which drained residential-proxy bandwidth in days. This endpoint
@@ -1097,13 +1104,13 @@ async def scrape_linkedin_guest(
     params_base = {
         "keywords": search_term,
         "location": location or "United States",
-        "f_TPR": f"r{max(days, 1) * 86400}",   # posted within N days
+        "f_TPR": f"r{seconds if seconds else max(days, 1) * 86400}",   # posted within the window
     }
     if work_type and work_type in _LI_WORK_TYPES:
         params_base["f_WT"] = _LI_WORK_TYPES[work_type]
 
     client_kwargs: dict = {"timeout": 30, "headers": headers,
-                           "follow_redirects": True}
+                           "follow_redirects": strict is None}
     if settings.proxy_url:
         client_kwargs["proxy"] = settings.proxy_url
 
@@ -1115,11 +1122,26 @@ async def scrape_linkedin_guest(
         async with httpx.AsyncClient(**client_kwargs) as client:
             for page in range(pages):
                 params = dict(params_base, start=page * 10)
+                if strict is not None:
+                    strict["requests"] += 1
                 try:
                     resp = await client.get(_LI_GUEST, params=params)
                 except Exception as e:
                     logger.warning(f"[LinkedInGuest] page {page} error: {e}")
+                    if strict is not None:
+                        strict["error"] += 1
                     break
+                if strict is not None:
+                    strict[str(resp.status_code)] += 1
+                    if resp.status_code != 200 or "jobs-guest" not in str(resp.url):
+                        strict["blocked"] = resp.status_code if resp.status_code != 200 else 302
+                        logger.warning(f"[LinkedInGuest] free mode: HTTP {resp.status_code} "
+                                       f"at {str(resp.url)[:80]} - stopping")
+                        break
+                    body = resp.text.lower()
+                    if any(marker in body for marker in ("/checkpoint/challenge", "/uas/login", 'id="authwall"', 'name="session_password"')):
+                        strict["blocked"] = "challenge"
+                        break
                 if resp.status_code == 429:
                     # Deep pagination makes 429s likely. Pause once and retry
                     # this page rather than abandoning the whole term.
@@ -1136,6 +1158,8 @@ async def scrape_linkedin_guest(
                     break
 
                 cards = _LI_CARD_RE.findall(resp.text)
+                if strict is not None:
+                    strict["cards"] += len(cards)
                 if not cards:
                     break
                 page_start_idx = len(jobs)
@@ -1242,7 +1266,7 @@ async def scrape_linkedin_guest(
                 if empty_streak >= 2:
                     break
 
-                await asyncio.sleep(1.0)  # be polite between pages
+                await asyncio.sleep(LI_FREE_GAP if strict is not None else 1.0)  # polite between pages
     except Exception as e:
         logger.error(f"[LinkedInGuest] '{search_term}': {e}")
 
@@ -1252,6 +1276,67 @@ async def scrape_linkedin_guest(
         f"+{len(inserted)} new"
     )
     return inserted
+
+
+# v2.64.0 free LinkedIn (no proxy). Measured 18 Dec: one guest search from
+# Railway's own IP answered 200 with 10 cards (v2.39.0 had seen 403s). A single
+# datacenter IP cannot carry the old proxy volume (3 workers x 6 terms x 12
+# pages), so: remote only, posted in the last hour, at most LI_FREE_MAX_REQUESTS
+# a pass, one at a time, LI_FREE_GAP apart; the first block rests LinkedIn
+# (30 min doubling to 6 h, cleared by a clean pass).
+LI_FREE_MAX_REQUESTS = 10
+LI_FREE_TERMS_PER_PROFILE = 3
+LI_FREE_PAGES = 2
+LI_FREE_GAP = 3.0
+LI_FREE_WINDOW_SECONDS = 3600
+LI_FREE_REST_FIRST = 1800.0
+LI_FREE_REST_MAX = 6 * 3600.0
+_LI_FREE = {"until": 0.0, "strikes": 0, "cycle": 0}
+
+
+async def linkedin_free_pass(profiles: list) -> dict:
+    """One small, fresh-first LinkedIn pass without a proxy. Returns its stats."""
+    import time as _time
+    from collections import Counter as _Counter
+    now = _time.monotonic()
+    if now < _LI_FREE["until"]:
+        return {"resting_min": round((_LI_FREE["until"] - now) / 60)}
+    _LI_FREE["cycle"] += 1
+    cycle = _LI_FREE["cycle"]
+    stats = _Counter()
+    inserted = 0
+    profiles = list(profiles or [])
+    if profiles:
+        # The budget runs out after ~2 profiles, so a different profile leads
+        # each pass; otherwise later profiles would never be searched.
+        lead = cycle % len(profiles)
+        profiles = profiles[lead:] + profiles[:lead]
+    for profile in profiles:
+        terms = [t for t in (_build_profile_terms(profile) or [profile.get("title", "")]) if t]
+        if not terms:
+            continue
+        k = min(LI_FREE_TERMS_PER_PROFILE, len(terms))
+        start = (cycle * k) % len(terms)
+        for term in [terms[(start + i) % len(terms)] for i in range(k)]:
+            if stats["requests"] >= LI_FREE_MAX_REQUESTS or stats.get("blocked"):
+                break
+            pages = max(1, min(LI_FREE_PAGES, LI_FREE_MAX_REQUESTS - stats["requests"]))
+            rows = await scrape_linkedin_guest(term, "United States", profile.get("id"), pages=pages,
+                                               work_type="remote", seconds=LI_FREE_WINDOW_SECONDS,
+                                               strict=stats)
+            inserted += len(rows)
+            await asyncio.sleep(LI_FREE_GAP)
+    blocked = stats.pop("blocked", None)
+    if blocked:
+        rest = min(LI_FREE_REST_MAX, LI_FREE_REST_FIRST * (2 ** _LI_FREE["strikes"]))
+        _LI_FREE["strikes"] += 1
+        _LI_FREE["until"] = _time.monotonic() + rest
+        stats["rest_min"] = round(rest / 60)
+    elif stats["200"] and not stats["error"]:
+        _LI_FREE["strikes"] = 0
+    logger.info(f"[LinkedIn] free pass {cycle} done: inserted={inserted} blocked={blocked} "
+                f"stats={dict(stats)}")
+    return {"inserted": inserted, "blocked": blocked, **stats}
 
 
 _LI_DESC_RE = re.compile(

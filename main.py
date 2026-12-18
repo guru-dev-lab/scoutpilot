@@ -29,9 +29,10 @@ _AI_BAND_HIGH = 75
 # site and i dont like that.. its like easy apply".
 SIGNUP_WALL_SOURCES = ("himalayas", "himalayas_rss", "jobicy", "jobicy_rss")
 
-BUILD_VERSION = "2.63.1"
+BUILD_VERSION = "2.64.0"
 BUILD_DATE = "2026-12-17"
 RECENT_CHANGES = [
+    {"version": "2.64.0", "date": "2026-12-18", "status": "active", "change": "LinkedIn is back without a proxy, owner's request. A probe from Railway's own address on 18 Dec got a normal answer with 10 jobs (in September it was refused). One small pass every 5 minutes: remote jobs posted in the last hour, at most 10 requests, one at a time, 3 seconds apart, search titles and the leading profile rotating each pass. The first sign of refusal (error status, a redirect, a login or challenge page) stops the pass and rests LinkedIn 30 minutes, doubling up to 6 hours; a clean pass clears it. Hybrid and onsite LinkedIn stay proxy-only. Rows are board rows, as before. Every pass logs one [LinkedIn] free pass line. Built with Codex, who reviewed it and added the timeout, redirect and challenge guards."},
     {"version": "2.63.1", "date": "2026-12-18", "status": "active", "change": "Diagnostics only: Workday refused about 85% of companies, but from the same server a plain request to a refused company (NVIDIA) answered 200 with 2,000 jobs. A new read-only route tests which part of our request draws the refusal (identification text, request body, accept header), and the probe may now make one request to LinkedIn's public guest job search to see whether free LinkedIn works from Railway at all."},
     {"version": "2.63.0", "date": "2026-12-18", "status": "active", "change": "Owner: jobs older than 3 days are deleted outright (the table held 36,267 rows while the board shows 2 days). A job now goes when it was POSTED or FOUND more than 3 days ago (date-only postings count from the end of that day); saved and applied jobs are always kept. A posting older than 3 days is refused at insert, so a company board that still lists it cannot bring it back as new on the next sweep. The cleanup already runs hourly. The 12-hour Indeed deep pass now asks for 3 days, not 7, and the board Time filter drops the 7- and 30-day options."},
     {"version": "2.62.0", "date": "2026-12-18", "status": "active", "change": "Workday was refusing us: each sweep sent about 2,240 requests and got about 1,800 HTTP 429, so most big-employer Workday boards were never read. The block is per company (one company refused while another on the same Workday cluster answered), and our hourly visit of 4 searches back to back kept renewing it. Now each company gets one request at a time, a second apart; a refusal stops that company for the sweep and rests it 90 minutes (doubling up to 6 hours, cleared the moment it answers) so the block can expire. Workday rotation now follows the clock, so a deploy no longer restarts at the same first quarter of companies. Greenhouse pace capped at the proven 8 requests/s: the self-tuning pace showed 12/s and 9/s both get refused within minutes, while 8/s ran an hour clean."},
@@ -1047,14 +1048,17 @@ async def lifespan(app: FastAPI):
             if "linkedin" not in await get_enabled_sources():
                 return
             if not settings.proxy_url:
-                # Railway is a datacenter IP and LinkedIn's guest feed answers
-                # it with 403/CAPTCHA outright (1 job ever, pre-proxy). Without
-                # a residential proxy the cycle cannot return a row, so skip it
-                # instead of hammering LinkedIn for nothing. Set PROXY_URL to
-                # re-enable.
-                _log_once("linkedin-no-proxy",
-                          "[LinkedIn] no PROXY_URL configured — LinkedIn workers idle "
-                          "(datacenter IPs are blocked). Set PROXY_URL to re-enable.")
+                # v2.64.0: Railway's own IP answered LinkedIn's guest search with
+                # 200 + 10 cards on 18 Dec (v2.39.0 had seen 403s). Without a
+                # proxy only the remote worker runs, as a small fresh-first pass
+                # with a circuit breaker (scraper.linkedin_free_pass); hybrid and
+                # onsite stay proxy-only.
+                if work_type != "remote":
+                    _log_once(f"linkedin-no-proxy-{work_type}",
+                              f"[LinkedIn] {work_type}: proxy-only; free mode runs remote only.")
+                    return
+                from scraper import linkedin_free_pass
+                await linkedin_free_pass(await get_profiles() or [])
                 return
             profiles = await get_profiles()
             if not profiles:
