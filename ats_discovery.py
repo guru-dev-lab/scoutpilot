@@ -1008,8 +1008,14 @@ async def discover_new_ats_companies() -> dict:
         # these. This is what populates the newer platforms: their rosters
         # started empty, and LinkedIn/Indeed give us thousands of employer
         # names that never appear as an ATS URL anywhere in our data.
+        # v2.65.0: Workable is NOT name-guessed any more. Its own 429 body says
+        # "Too many requests for resources that do not exist (404). You are
+        # temporarily throttled" (seen from Railway 18 Dec under every identity):
+        # most guessed slugs 404, and the throttle then hit our real board sweep
+        # (395-468 refusals a cold sweep). Workable boards still come in from
+        # real apply.workable.com links (extract_workable).
         name_platforms = ("greenhouse", "lever", "ashby", "smartrecruiters",
-                          "workable", "recruitee", "breezy") + _MORE_NAME_FUZZ
+                          "recruitee", "breezy") + _MORE_NAME_FUZZ
         name_candidates_added = 0
         for cn in ordered_names:
             variants = slug_variants_from_name(cn)

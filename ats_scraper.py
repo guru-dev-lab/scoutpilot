@@ -1634,6 +1634,36 @@ _PLATFORM_FETCHERS = {
 }
 
 
+# v2.65.0 platform breaker. Measured 18 Dec: Rippling answered 403 (a Cloudflare
+# block page, the same for our identity, desktop Chrome and bare Python) to 261
+# of 261 boards on every sweep all day: 261 wasted requests every ~15 minutes to
+# Cloudflare, which also fronts Workable. A sweep that every board refused (no
+# 200/304 at all, and at least PLATFORM_REST_MIN_REFUSED refusals) rests that
+# platform 6 h, doubling to 24 h; any answered board clears it.
+PLATFORM_REST_FIRST = 6 * 3600.0
+PLATFORM_REST_MAX = 24 * 3600.0
+PLATFORM_REST_MIN_REFUSED = 20
+_PLATFORM_REST: dict = {}
+
+
+def _platform_breaker(platform: str, stats, boards: int) -> None:
+    answered = stats.get("200", 0) + stats.get("304", 0)
+    refused = stats.get("403", 0)
+    prev = _PLATFORM_REST.get(platform)
+    if answered:
+        if prev:
+            _PLATFORM_REST.pop(platform, None)
+            logger.info(f"[{platform}] answered again: breaker cleared")
+        return
+    if refused >= max(PLATFORM_REST_MIN_REFUSED, boards // 2):
+        strikes = (prev or {}).get("strikes", 0)
+        rest = min(PLATFORM_REST_MAX, PLATFORM_REST_FIRST * (2 ** strikes))
+        _PLATFORM_REST[platform] = {"until": time.monotonic() + rest, "strikes": strikes + 1,
+                                    "why": f"{refused}/{boards} answered 403"}
+        logger.warning(f"[{platform}] every board refused ({refused} x 403, 0 answered): "
+                       f"platform rests {rest / 3600:.0f} h")
+
+
 async def _fetch_platform(
     platform: str,
     companies: list[dict],
@@ -1647,6 +1677,12 @@ async def _fetch_platform(
 
     fetcher = _PLATFORM_FETCHERS.get(platform)
     if not fetcher:
+        return 0
+
+    _rest = _PLATFORM_REST.get(platform)
+    if _rest and time.monotonic() < _rest["until"]:
+        logger.info(f"[{platform}] resting {(_rest['until'] - time.monotonic()) / 60:.0f} more min: "
+                    f"last sweep was refused by every board ({_rest['why']})")
         return 0
 
     sem = asyncio.Semaphore(_PLATFORM_CONCURRENCY.get(platform, PLATFORM_CONCURRENCY))
@@ -1719,6 +1755,7 @@ async def _fetch_platform(
         logger.info(f"[{platform}] sweep done {len(companies)} companies, "
                     f"{_prog['rows']} inserted, {client.unchanged} unchanged, {time.monotonic() - _t0:.0f}s "
                     f"{sweep} counters={dict(client.stats)}")
+        _platform_breaker(platform, client.stats, len(companies))
         if platform == "greenhouse":
             roster = "\n".join(str(c.get("slug", "")) for c in companies)
             _gl = _HOST_LIMITERS.get("boards-api.greenhouse.io")
