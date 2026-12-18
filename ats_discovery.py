@@ -798,6 +798,12 @@ async def _verify_candidate(
     expected_name = (cand.get("name_hint") or "").strip()
     require_name_match = bool(cand.get("strict_name"))  # set by name-fuzz path
 
+    # v2.66.0 (Codex review): a platform the breaker is resting gets no probes
+    # from discovery either; Rippling was still being probed during its rest.
+    from ats_scraper import platform_resting
+    if platform_resting(ats):
+        return None
+
     try:
         if ats == "greenhouse":
             slug = cand["slug"]

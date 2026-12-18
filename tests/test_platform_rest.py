@@ -80,6 +80,18 @@ async def main():
     # 6. too few refusals to judge (small roster) never trips it
     a._platform_breaker("greenhouse", {"403": 10}, 10)
     assert "greenhouse" not in a._PLATFORM_REST
+    # 7. one board can 403 twice (Workable widget + v3): 25 refusals over 30
+    #    boards could be just 13 boards, so it must not trip (Codex review).
+    a._platform_breaker("workable", {"403": 25}, 30)
+    assert "workable" not in a._PLATFORM_REST
+    # 8. discovery makes no probe to a resting platform (Codex review).
+    import ats_discovery
+    a._PLATFORM_REST["greenhouse"] = {"until": time.monotonic() + 600, "strikes": 1, "why": "test"}
+    CALLS.clear()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as c:
+        got = await ats_discovery._verify_candidate(c, {"ats": "greenhouse", "slug": "acme"})
+    assert got is None and CALLS == [], CALLS
+    a._PLATFORM_REST.clear()
     print("OK: platform breaker rests on all-403 sweeps (6 h -> 12 h), skips while resting, clears on answer")
 
 

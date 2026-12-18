@@ -347,6 +347,8 @@ WORKDAY_GAP_SECONDS = 1.0
 WORKDAY_COOLDOWN_FIRST = 90 * 60.0
 WORKDAY_COOLDOWN_MAX = 6 * 3600.0
 _WD_COOLDOWN: dict = {}   # tenant host -> {"until": monotonic, "strikes": int}
+import rest_store as _rest_store
+_WD_COOLDOWN.update(_rest_store.load("workday"))   # v2.66.0: survives restarts
 
 
 def _wd_resting(host: str) -> bool:
@@ -1644,6 +1646,13 @@ PLATFORM_REST_FIRST = 6 * 3600.0
 PLATFORM_REST_MAX = 24 * 3600.0
 PLATFORM_REST_MIN_REFUSED = 20
 _PLATFORM_REST: dict = {}
+_PLATFORM_REST.update(_rest_store.load("platform"))   # v2.66.0
+
+
+def platform_resting(platform: str) -> bool:
+    """True while the breaker rests this platform (sweeps and discovery both skip it)."""
+    rest = _PLATFORM_REST.get(platform)
+    return bool(rest) and time.monotonic() < rest["until"]
 
 
 def _platform_breaker(platform: str, stats, boards: int) -> None:
@@ -1654,14 +1663,19 @@ def _platform_breaker(platform: str, stats, boards: int) -> None:
         if prev:
             _PLATFORM_REST.pop(platform, None)
             logger.info(f"[{platform}] answered again: breaker cleared")
+            _rest_store.save("platform", _PLATFORM_REST)
         return
-    if refused >= max(PLATFORM_REST_MIN_REFUSED, boards // 2):
+    # Counts responses, and one board can answer 403 twice (Workable: widget
+    # then v3), so require as many refusals as boards: at worst that is half
+    # the boards refusing, with none answering (Codex review of v2.65.0).
+    if refused >= max(PLATFORM_REST_MIN_REFUSED, boards):
         strikes = (prev or {}).get("strikes", 0)
         rest = min(PLATFORM_REST_MAX, PLATFORM_REST_FIRST * (2 ** strikes))
         _PLATFORM_REST[platform] = {"until": time.monotonic() + rest, "strikes": strikes + 1,
                                     "why": f"{refused}/{boards} answered 403"}
         logger.warning(f"[{platform}] every board refused ({refused} x 403, 0 answered): "
                        f"platform rests {rest / 3600:.0f} h")
+        _rest_store.save("platform", _PLATFORM_REST)
 
 
 async def _fetch_platform(
@@ -1680,7 +1694,7 @@ async def _fetch_platform(
         return 0
 
     _rest = _PLATFORM_REST.get(platform)
-    if _rest and time.monotonic() < _rest["until"]:
+    if platform_resting(platform):
         logger.info(f"[{platform}] resting {(_rest['until'] - time.monotonic()) / 60:.0f} more min: "
                     f"last sweep was refused by every board ({_rest['why']})")
         return 0
@@ -1756,6 +1770,8 @@ async def _fetch_platform(
                     f"{_prog['rows']} inserted, {client.unchanged} unchanged, {time.monotonic() - _t0:.0f}s "
                     f"{sweep} counters={dict(client.stats)}")
         _platform_breaker(platform, client.stats, len(companies))
+        if platform == "workday":
+            _rest_store.save("workday", _WD_COOLDOWN)
         if platform == "greenhouse":
             roster = "\n".join(str(c.get("slug", "")) for c in companies)
             _gl = _HOST_LIMITERS.get("boards-api.greenhouse.io")

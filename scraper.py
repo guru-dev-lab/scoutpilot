@@ -1326,6 +1326,90 @@ LI_FREE_WINDOW_SECONDS = 3600
 LI_FREE_REST_FIRST = 1800.0
 LI_FREE_REST_MAX = 6 * 3600.0
 _LI_FREE = {"until": 0.0, "strikes": 0, "cycle": 0}
+import rest_store as _rest_store
+_LI_FREE.update(_rest_store.load("linkedin").get("state") or {})   # v2.66.0
+
+# v2.66.0, agreed with Codex: the guest list has no apply-method flag, the job
+# page does (_li_apply_is_offsite). After its searches a pass spends what is
+# left of its budget (at most LI_FREE_DETAIL_MAX) reading the job pages of the
+# best new LinkedIn rows: employer-site apply -> direct apply; Easy Apply stays a
+# board row; the description feeds scoring. Same budget, same breaker.
+LI_FREE_DETAIL_MAX = 2
+LI_FREE_DETAIL_HOURS = 3
+_LI_DETAIL_TRIED: set = set()
+_LI_BLOCK_MARKERS = ("/checkpoint/challenge", "/uas/login", 'id="authwall"',
+                     'name="session_password"')
+
+
+async def _li_free_details(n: int, stats) -> None:
+    from database import get_db, _write_lock, MAX_DESCRIPTION_CHARS, update_job_status
+    db = await get_db()
+    try:
+        cur = await db.execute(
+            "SELECT id, source_url FROM jobs WHERE source = 'linkedin' "
+            "AND (description IS NULL OR description = '') AND status NOT IN ('hidden') "
+            "AND scored_at IS NOT NULL AND scored_at != '' AND relevance_score >= 50 "
+            "AND datetime(substr(first_seen_at, 1, 19)) >= datetime('now', ?) "
+            "ORDER BY relevance_score DESC, first_seen_at DESC LIMIT 20",
+            (f"-{LI_FREE_DETAIL_HOURS} hours",))
+        rows = [dict(r) for r in await cur.fetchall()
+                if r["id"] not in _LI_DETAIL_TRIED and r["source_url"]][:n]
+    finally:
+        await db.close()
+    if not rows:
+        return
+    headers = {
+        "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                       "AppleWebKit/537.36 (KHTML, like Gecko) "
+                       "Chrome/126.0 Safari/537.36"),
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    async with httpx.AsyncClient(timeout=30, headers=headers, follow_redirects=True) as client:
+        for row in rows:
+            _LI_DETAIL_TRIED.add(row["id"])
+            stats["requests"] += 1
+            stats["detail"] += 1
+            try:
+                resp = await client.get(row["source_url"])
+            except Exception:
+                stats["error"] += 1
+                break
+            final = str(resp.url)
+            if resp.status_code == 404:
+                await update_job_status(row["id"], "hidden")
+                stats["detail_gone"] += 1
+                continue
+            if (resp.status_code != 200 or "authwall" in final or "/login" in final
+                    or "checkpoint" in final
+                    or any(m in resp.text for m in _LI_BLOCK_MARKERS)):
+                stats["blocked"] = resp.status_code if resp.status_code != 200 else "challenge"
+                logger.warning(f"[LinkedIn] detail: HTTP {resp.status_code} at {final[:80]} - stopping")
+                break
+            if "expired_jd_redirect" in final or "/jobs/view/" not in final:
+                await update_job_status(row["id"], "hidden")
+                stats["detail_gone"] += 1
+                continue
+            offsite = _li_apply_is_offsite(resp.text)
+            stats["detail_offsite" if offsite else "detail_easy_apply"] += 1
+            m = _LI_DESC_RE.search(resp.text) or _LI_DESC_FALLBACK_RE.search(resp.text)
+            text = ""
+            if m:
+                text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m.group(1))).strip()
+            async with _write_lock():
+                db = await get_db()
+                try:
+                    if len(text) >= 80:
+                        await db.execute(
+                            "UPDATE jobs SET is_direct_apply = ?, description = ?, scored_at = NULL "
+                            "WHERE id = ?", (1 if offsite else 0, text[:MAX_DESCRIPTION_CHARS], row["id"]))
+                    else:
+                        await db.execute("UPDATE jobs SET is_direct_apply = ? WHERE id = ?",
+                                         (1 if offsite else 0, row["id"]))
+                    await db.commit()
+                finally:
+                    await db.close()
+            await asyncio.sleep(LI_FREE_GAP)
 
 
 async def linkedin_free_pass(profiles: list) -> dict:
@@ -1347,6 +1431,10 @@ async def linkedin_free_pass(profiles: list) -> dict:
         profiles = profiles[lead:] + profiles[:lead]
     budget = max(2, LI_FREE_MAX_REQUESTS >> _LI_FREE["strikes"])
     stats["budget"] = budget
+    try:
+        await _li_free_details(min(LI_FREE_DETAIL_MAX, budget // 3), stats)
+    except Exception as e:
+        logger.warning(f"[LinkedIn] detail step skipped: {e}")
     for profile in profiles:
         terms = [t for t in (_build_profile_terms(profile) or [profile.get("title", "")]) if t]
         if not terms:
@@ -1372,6 +1460,7 @@ async def linkedin_free_pass(profiles: list) -> dict:
         _LI_FREE["strikes"] = 0
     logger.info(f"[LinkedIn] free pass {cycle} done: inserted={inserted} blocked={blocked} "
                 f"stats={dict(stats)}")
+    _rest_store.save("linkedin", {"state": _LI_FREE})
     return {"inserted": inserted, "blocked": blocked, **stats}
 
 
