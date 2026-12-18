@@ -1168,9 +1168,9 @@ async def scrape_linkedin_guest(
                     strict[str(resp.status_code)] += 1
                     if resp.status_code != 200 or "jobs-guest" not in str(resp.url):
                         strict["blocked"] = resp.status_code if resp.status_code != 200 else 302
-                        _ra = (resp.headers.get("retry-after") or "").strip()
-                        if _ra.isdigit():
-                            strict["retry_after"] = int(_ra)   # Codex: honour it
+                        _ra = _li_retry_after(resp)
+                        if _ra:
+                            strict["retry_after"] = max(strict.get("retry_after", 0), _ra)
                         logger.warning(f"[LinkedInGuest] free mode: HTTP {resp.status_code} "
                                        f"at {str(resp.url)[:80]} - stopping")
                         break
@@ -1342,6 +1342,24 @@ LI_FREE_MAX_TITLES = 12           # longer OR lists rotate through the titles
 LI_FREE_REST_FIRST = 1800.0
 LI_FREE_REST_MAX = 6 * 3600.0
 _LI_FREE = {"until": 0.0, "strikes": 0, "cycle": 0}
+
+
+def _li_retry_after(resp) -> int:
+    """Seconds LinkedIn asked us to wait: Retry-After as seconds or as an HTTP
+    date (both are legal - Codex review of 2.67.0). 0 when absent or unreadable."""
+    raw = (resp.headers.get("retry-after") or "").strip()
+    if not raw:
+        return 0
+    if raw.isdigit():
+        return int(raw)
+    try:
+        from email.utils import parsedate_to_datetime
+        when = parsedate_to_datetime(raw)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0, int((when - datetime.now(timezone.utc)).total_seconds()))
+    except (TypeError, ValueError, IndexError):
+        return 0
 import rest_store as _rest_store
 _LI_FREE.update(_rest_store.load("linkedin").get("state") or {})   # v2.66.0
 
@@ -1426,6 +1444,9 @@ async def _li_free_details(n: int, stats) -> None:
                     or "checkpoint" in final
                     or (not _has_desc and any(m in resp.text for m in _LI_BLOCK_MARKERS))):
                 stats["blocked"] = resp.status_code if resp.status_code != 200 else "challenge"
+                _ra = _li_retry_after(resp)
+                if _ra:
+                    stats["retry_after"] = max(stats.get("retry_after", 0), _ra)
                 logger.warning(f"[LinkedIn] detail: HTTP {resp.status_code} at {final[:80]} - stopping")
                 break
             if "expired_jd_redirect" in final or "/jobs/view/" not in final:
@@ -1489,13 +1510,27 @@ async def linkedin_free_pass(profiles: list) -> dict:
     # can be hours; read back over the whole gap (plus 5 min overlap) so no new
     # job slips between passes. First ever pass: the last hour.
     started_wall = _time.time()
-    last_ok = float(_LI_FREE.get("last_ok_wall") or 0)
+    # Per title (Codex review of 2.67.0): with more titles than one query holds,
+    # groups rotate, so each title keeps its own last good search and the window
+    # reaches back to the OLDEST one among the titles asked now.
+    title_ok = _LI_FREE.setdefault("title_ok", {})
+    fallback = float(_LI_FREE.get("last_ok_wall") or 0)
+    lasts = [float(title_ok.get(t.lower()) or fallback) for t in titles]
+    last_ok = min(lasts) if all(lasts) else 0.0
     window = (int(min(LI_FREE_WINDOW_MAX, max(LI_FREE_WINDOW_SECONDS, started_wall - last_ok + 300)))
               if last_ok else 3600)
     stats["window_min"] = round(window / 60)
     rows = await scrape_linkedin_guest(query, "United States", profiles[0].get("id"), pages=pages,
                                        work_type="remote", seconds=window, strict=stats)
     inserted += len(rows)
+    search_requests = stats["requests"]
+    # Every page we were allowed was full and still bringing new jobs: there may
+    # be more in the window than the budget reads. Say so, never hide it.
+    if (rows and not stats.get("blocked") and search_requests == pages
+            and stats["cards"] >= 10 * pages):
+        stats["saturated"] = 1
+        logger.warning(f"[LinkedIn] window of {stats['window_min']} min filled all {pages} "
+                       f"page(s) - some new jobs may be beyond the budget")
     # A job-page check only when the search was a single request and the budget
     # still has room: new jobs come first.
     left = budget - stats["requests"]
@@ -1508,14 +1543,18 @@ async def linkedin_free_pass(profiles: list) -> dict:
     blocked = stats.pop("blocked", None)
     retry_after = stats.pop("retry_after", 0)
     if blocked:
+        # Our own back-off is capped; LinkedIn's requested wait is honoured in
+        # full (Codex review), with a 7-day sanity bound on a garbled header.
         rest = min(LI_FREE_REST_MAX, LI_FREE_REST_FIRST * (2 ** _LI_FREE["strikes"]))
-        rest = max(rest, min(float(retry_after), LI_FREE_REST_MAX))   # honour Retry-After (Codex)
+        rest = max(rest, min(float(retry_after), 7 * 86400.0))
         _LI_FREE["strikes"] += 1
         _LI_FREE["until"] = _time.monotonic() + rest
         stats["rest_min"] = round(rest / 60)
     elif stats["200"] and not stats["error"]:
         _LI_FREE["strikes"] = 0
         _LI_FREE["last_ok_wall"] = started_wall
+        for t in titles:
+            title_ok[t.lower()] = started_wall
     logger.info(f"[LinkedIn] free pass {cycle} done: inserted={inserted} blocked={blocked} "
                 f"stats={dict(stats)}")
     _rest_store.save("linkedin", {"state": _LI_FREE})

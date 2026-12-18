@@ -157,3 +157,12 @@ s._LI_FREE.update(until=0.0, strikes=0)
 out, calls = run(redirect_to("https://www.linkedin.com/authwall?trk=x"))
 assert len(calls) == 2 and out["blocked"] == 302, (calls, out)
 print("OK: redirects never followed, unknown target skipped, only expiry hides, login redirect = block")
+
+# 8. Codex review: a 429 on a job page carries Retry-After too.
+asyncio.run(seed())
+s._LI_DETAIL_TRIED.clear()
+s._LI_FREE.update(until=0.0, strikes=0)
+out, calls = run(lambda req: httpx.Response(429, headers={"retry-after": "5400"})
+                 if "/jobs/view/" in str(req.url) else httpx.Response(200, text=""))
+assert out["blocked"] == 429 and out["rest_min"] == 90, out
+print("OK: a job-page 429 honours Retry-After")
