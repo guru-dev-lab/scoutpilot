@@ -29,9 +29,10 @@ _AI_BAND_HIGH = 75
 # site and i dont like that.. its like easy apply".
 SIGNUP_WALL_SOURCES = ("himalayas", "himalayas_rss", "jobicy", "jobicy_rss")
 
-BUILD_VERSION = "2.63.0"
+BUILD_VERSION = "2.63.1"
 BUILD_DATE = "2026-12-17"
 RECENT_CHANGES = [
+    {"version": "2.63.1", "date": "2026-12-18", "status": "active", "change": "Diagnostics only: Workday refused about 85% of companies, but from the same server a plain request to a refused company (NVIDIA) answered 200 with 2,000 jobs. A new read-only route tests which part of our request draws the refusal (identification text, request body, accept header), and the probe may now make one request to LinkedIn's public guest job search to see whether free LinkedIn works from Railway at all."},
     {"version": "2.63.0", "date": "2026-12-18", "status": "active", "change": "Owner: jobs older than 3 days are deleted outright (the table held 36,267 rows while the board shows 2 days). A job now goes when it was POSTED or FOUND more than 3 days ago (date-only postings count from the end of that day); saved and applied jobs are always kept. A posting older than 3 days is refused at insert, so a company board that still lists it cannot bring it back as new on the next sweep. The cleanup already runs hourly. The 12-hour Indeed deep pass now asks for 3 days, not 7, and the board Time filter drops the 7- and 30-day options."},
     {"version": "2.62.0", "date": "2026-12-18", "status": "active", "change": "Workday was refusing us: each sweep sent about 2,240 requests and got about 1,800 HTTP 429, so most big-employer Workday boards were never read. The block is per company (one company refused while another on the same Workday cluster answered), and our hourly visit of 4 searches back to back kept renewing it. Now each company gets one request at a time, a second apart; a refusal stops that company for the sweep and rests it 90 minutes (doubling up to 6 hours, cleared the moment it answers) so the block can expire. Workday rotation now follows the clock, so a deploy no longer restarts at the same first quarter of companies. Greenhouse pace capped at the proven 8 requests/s: the self-tuning pace showed 12/s and 9/s both get refused within minutes, while 8/s ran an hour clean."},
     {"version": "2.61.1", "date": "2026-12-18", "status": "active", "change": "Greenhouse pace now finds its own limit. Live: 8 requests/s had 0 refusals, 12/s had 11 (all re-read, nothing missed), and halving to 6/s for an hour made rounds slower than needed. Now a refusal slows us to 75% and every clean 10 minutes adds 1 request/s back (cap 12, floor 3), so the pace settles just under what Greenhouse allows and rounds stay as short as it permits."},
@@ -1485,7 +1486,7 @@ def _validate_xhire_jwt(token: str) -> bool:
 class AuthMiddleware(BaseHTTPMiddleware):
     """Block all routes except /login when SITE_PASSWORD is set and user has no session."""
 
-    OPEN_PATHS = {"/login", "/favicon.ico", "/healthz", "/api/test-sources", "/api/debug/scrape-log", "/api/debug/sources", "/api/debug/outbound-ip", "/api/debug/storage", "/api/debug/storage-reclaim", "/api/debug/pipeline", "/api/status", "/api/ats-pages", "/api/debug/ats-probe", "/api/debug/workday-raw", "/api/debug/workday-root", "/api/debug/workday-find", "/api/debug/profile", "/api/debug/http-probe", "/api/debug/builtin-probe", "/api/debug/freshness"}
+    OPEN_PATHS = {"/login", "/favicon.ico", "/healthz", "/api/test-sources", "/api/debug/scrape-log", "/api/debug/sources", "/api/debug/outbound-ip", "/api/debug/storage", "/api/debug/storage-reclaim", "/api/debug/pipeline", "/api/status", "/api/ats-pages", "/api/debug/ats-probe", "/api/debug/workday-raw", "/api/debug/workday-matrix", "/api/debug/workday-root", "/api/debug/workday-find", "/api/debug/profile", "/api/debug/http-probe", "/api/debug/builtin-probe", "/api/debug/freshness"}
 
     async def dispatch(self, request: Request, call_next):
         # If no password configured, let everything through
@@ -3224,7 +3225,7 @@ async def api_http_probe(url: str = Query(...), method: str = Query("GET"),
     allowed = ("workable.com", "dayforcehcm.com", "paylocity.com", "successfactors.com",
                "taleo.net", "applytojob.com", "jazzhr.com", "teamtailor.com",
                "pinpointhq.com", "paycomonline.net", "bamboohr.com", "myworkdayjobs.com",
-               "governmentjobs.com", "avature.net", "builtin.com")
+               "governmentjobs.com", "avature.net", "builtin.com", "linkedin.com")
     if url[:8] != "https://" or not any(host == a or host.endswith("." + a) for a in allowed):
         return JSONResponse({"error": "host not allowed"}, status_code=400)
     async with httpx.AsyncClient(timeout=20, cookies=no_cookie_jar(), follow_redirects=True,
@@ -3266,6 +3267,36 @@ async def api_workday_root(host: str = Query(..., description="{tenant}.{wd}.myw
             except Exception as e:
                 out.append({"path": path, "error": str(e)})
     return out
+
+
+@app.get("/api/debug/workday-matrix")
+async def api_workday_matrix(base: str = Query(..., description="https://{tenant}.{wd}.myworkdayjobs.com/wday/cxs/{tenant}/{site}")):
+    """v2.63.1 diagnostic (18 Dec): which part of OUR request draws Workday's 429?
+    From the same Railway IP a plain {} POST got 200 while the sweep's requests
+    got 429. Runs UA x body combinations against one tenant, 2 s apart, and
+    returns only status codes. Read-only; myworkdayjobs cxs urls only."""
+    import httpx, re, asyncio as _aio
+    from ats_scraper import HTTP_HEADERS, no_cookie_jar
+    if not re.match(r"^https://[a-z0-9-]+\.wd\d+\.myworkdayjobs\.com/wday/cxs/[^/]+/[^/]+/?$", base):
+        return JSONResponse({"error": "base must be a myworkdayjobs cxs url"}, status_code=400)
+    uas = {"scoutpilot": HTTP_HEADERS["User-Agent"], "generic": "Mozilla/5.0",
+           "python": f"python-httpx/{httpx.__version__}"}
+    bodies = {"empty": {}, "search": {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": "Data Analyst"}}
+    accepts = {"json": "application/json", "json_html": "application/json, text/html"}
+    out = []
+    async with httpx.AsyncClient(timeout=20, cookies=no_cookie_jar()) as c:
+        for ua_k, ua in uas.items():
+            for b_k, body in bodies.items():
+                for a_k in (("json", "json_html") if ua_k == "scoutpilot" and b_k == "search" else ("json",)):
+                    try:
+                        r = await c.post(base.rstrip("/") + "/jobs", json=body,
+                                         headers={"User-Agent": ua, "Accept": accepts[a_k]})
+                        out.append({"ua": ua_k, "body": b_k, "accept": a_k, "status": r.status_code,
+                                    "total": (r.json().get("total") if r.status_code == 200 else None)})
+                    except Exception as e:
+                        out.append({"ua": ua_k, "body": b_k, "accept": a_k, "error": type(e).__name__})
+                    await _aio.sleep(2)
+    return {"base": base, "results": out}
 
 
 @app.get("/api/debug/workday-raw")
