@@ -1365,7 +1365,11 @@ async def _li_free_details(n: int, stats) -> None:
         "Accept": "text/html,application/xhtml+xml",
         "Accept-Language": "en-US,en;q=0.9",
     }
-    async with httpx.AsyncClient(timeout=30, headers=headers, follow_redirects=True) as client:
+    # v2.66.2 (Codex review): redirects are NOT followed, so one row is exactly
+    # one request and the budget and spacing hold. A redirect is judged from its
+    # Location: login/authwall/checkpoint = block; expired or away from the job
+    # = gone; to another /jobs/view/ page = skipped this pass.
+    async with httpx.AsyncClient(timeout=30, headers=headers, follow_redirects=False) as client:
         for i, row in enumerate(rows):
             if i:
                 await asyncio.sleep(LI_FREE_GAP)   # spacing on every path (Codex review)
@@ -1377,7 +1381,18 @@ async def _li_free_details(n: int, stats) -> None:
             except Exception:
                 stats["error"] += 1
                 break
-            stats["requests"] += len(resp.history)   # each redirect hop is a request too
+            if resp.is_redirect:
+                loc = resp.headers.get("location", "")
+                if any(k in loc for k in ("authwall", "/login", "checkpoint", "/uas/")):
+                    stats["blocked"] = 302
+                    logger.warning(f"[LinkedIn] detail: redirect to {loc[:80]} - stopping")
+                    break
+                if "/jobs/view/" in loc and "expired_jd_redirect" not in loc:
+                    stats["detail_moved"] += 1
+                    continue
+                await update_job_status(row["id"], "hidden")
+                stats["detail_gone"] += 1
+                continue
             final = str(resp.url)
             if resp.status_code == 404:
                 await update_job_status(row["id"], "hidden")

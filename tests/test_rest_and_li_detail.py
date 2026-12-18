@@ -142,7 +142,18 @@ def hop(req):
     return httpx.Response(200, text="")
 t0 = time.monotonic()
 out, calls = run(hop)
+views = [c for c in calls if "/jobs/view/" in c]
+assert len(views) == 2 and not any(c.endswith("/x") for c in calls), "redirect never followed"
 assert out["requests"] == len(calls), (out, calls)
-assert out["detail_gone"] == 1 and out["detail_offsite"] == 1, out
+assert out["detail_gone"] == 1 and out["detail_moved"] == 1, out
 assert time.monotonic() - t0 >= 0.05, "gap kept between detail requests"
-print("OK: redirect hops counted, spacing kept after a gone page")
+
+# 7. a redirect to the login wall is a block (not followed).
+asyncio.run(seed())
+s._LI_DETAIL_TRIED.clear()
+s._LI_FREE.update(until=0.0, strikes=0)
+out, calls = run(lambda req: httpx.Response(
+    302, headers={"location": "https://www.linkedin.com/authwall?trk=x"}) if "/jobs/view/" in str(req.url)
+    else httpx.Response(200, text=""))
+assert len(calls) == 1 and out["blocked"] == 302, (calls, out)
+print("OK: redirects never followed (one request per row), login redirect = block, spacing kept")
