@@ -2,6 +2,11 @@
 pages of the best new LinkedIn rows inside its own budget and breaker.
 
 Run: DATABASE_PATH=/tmp/sp/rd.db PYTHONPATH=$PWD .venv/bin/python tests/test_rest_and_li_detail.py"""
+import os
+import tempfile
+# Never touch a real database or real rests (Codex review): own temp folder,
+# set before database/config are imported.
+os.environ["DATABASE_PATH"] = os.path.join(tempfile.mkdtemp(), "t.db")
 import asyncio
 import time
 from datetime import datetime, timezone
@@ -108,3 +113,36 @@ assert len(calls) == 1 and out["blocked"] == "challenge" and out["rest_min"] == 
 saved = rest_store.load("linkedin")["state"]
 assert saved["until"] - time.monotonic() > 29 * 60, "LinkedIn rest written to disk"
 print("OK: a login wall on a job page rests LinkedIn, and the rest is saved for the next boot")
+
+# 5. v2.66.1: a real job page carries a sign-in pop-up (session_password) next
+#    to the description - that is a job page, not a block.
+MODAL_PAGE = ('<html><form class="sign-in-modal"><input name="session_password"></form>'
+              + OFFSITE_PAGE[6:])
+asyncio.run(seed())
+s._LI_DETAIL_TRIED.clear()
+s._LI_FREE.update(until=0.0, strikes=0)
+out, calls = run(lambda req: httpx.Response(200, text=MODAL_PAGE if "/jobs/view/" in str(req.url) else ""))
+assert not out.get("blocked") and out.get("detail_offsite") == 2, out
+print("OK: sign-in pop-up on a real job page is not a block")
+
+# 6. Codex review: redirect hops are counted, and a gone (404) page still waits
+#    the gap before the next request.
+asyncio.run(seed())
+s._LI_DETAIL_TRIED.clear()
+s._LI_FREE.update(until=0.0, strikes=0)
+s.LI_FREE_GAP = 0.05
+def hop(req):
+    u = str(req.url)
+    if u.endswith("/jobs/view/111"):
+        return httpx.Response(301, headers={"location": "https://www.linkedin.com/jobs/view/111/x"})
+    if "/jobs/view/111/x" in u:
+        return httpx.Response(200, text=OFFSITE_PAGE)
+    if "/jobs/view/222" in u:
+        return httpx.Response(404, text="")
+    return httpx.Response(200, text="")
+t0 = time.monotonic()
+out, calls = run(hop)
+assert out["requests"] == len(calls), (out, calls)
+assert out["detail_gone"] == 1 and out["detail_offsite"] == 1, out
+assert time.monotonic() - t0 >= 0.05, "gap kept between detail requests"
+print("OK: redirect hops counted, spacing kept after a gone page")

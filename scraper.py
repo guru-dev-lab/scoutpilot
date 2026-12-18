@@ -1366,7 +1366,9 @@ async def _li_free_details(n: int, stats) -> None:
         "Accept-Language": "en-US,en;q=0.9",
     }
     async with httpx.AsyncClient(timeout=30, headers=headers, follow_redirects=True) as client:
-        for row in rows:
+        for i, row in enumerate(rows):
+            if i:
+                await asyncio.sleep(LI_FREE_GAP)   # spacing on every path (Codex review)
             _LI_DETAIL_TRIED.add(row["id"])
             stats["requests"] += 1
             stats["detail"] += 1
@@ -1375,14 +1377,20 @@ async def _li_free_details(n: int, stats) -> None:
             except Exception:
                 stats["error"] += 1
                 break
+            stats["requests"] += len(resp.history)   # each redirect hop is a request too
             final = str(resp.url)
             if resp.status_code == 404:
                 await update_job_status(row["id"], "hidden")
                 stats["detail_gone"] += 1
                 continue
+            # v2.66.1: a real guest job page carries a sign-in pop-up, so login
+            # markers alone are not a block (pass 1 on 16:45 stopped on a 200
+            # /jobs/view/ page). A page holding the job description is a job
+            # page; markers count only when the description is missing.
+            _has_desc = bool(_LI_DESC_RE.search(resp.text) or _LI_DESC_FALLBACK_RE.search(resp.text))
             if (resp.status_code != 200 or "authwall" in final or "/login" in final
                     or "checkpoint" in final
-                    or any(m in resp.text for m in _LI_BLOCK_MARKERS)):
+                    or (not _has_desc and any(m in resp.text for m in _LI_BLOCK_MARKERS))):
                 stats["blocked"] = resp.status_code if resp.status_code != 200 else "challenge"
                 logger.warning(f"[LinkedIn] detail: HTTP {resp.status_code} at {final[:80]} - stopping")
                 break
@@ -1409,7 +1417,6 @@ async def _li_free_details(n: int, stats) -> None:
                     await db.commit()
                 finally:
                     await db.close()
-            await asyncio.sleep(LI_FREE_GAP)
 
 
 async def linkedin_free_pass(profiles: list) -> dict:

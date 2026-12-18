@@ -6,6 +6,11 @@ platform makes no requests; any answered board clears the breaker.
 
 Run:  PYTHONPATH=$PWD .venv/bin/python tests/test_platform_rest.py
 """
+import os
+import tempfile
+# Never touch a real database or real rests (Codex review): own temp folder,
+# set before database/config are imported.
+os.environ["DATABASE_PATH"] = os.path.join(tempfile.mkdtemp(), "t.db")
 import asyncio
 import time
 from unittest.mock import AsyncMock, patch
