@@ -86,6 +86,8 @@ def compute(rows: Iterable[tuple], since: Optional[datetime] = None,
     out: the since-last-deploy view. late_after_min adds a found_late count."""
     per: dict[str, list[float]] = {}
     exc: dict[str, dict[str, int]] = {}
+    remote_per = {}
+    remote_excluded = {}
     remote: list[float] = []
     remote_exc: dict[str, int] = {}
     for source, posted_at, first_seen_at, work_type in rows:
@@ -102,11 +104,18 @@ def compute(rows: Iterable[tuple], since: Optional[datetime] = None,
             exc.setdefault(src, {}).setdefault(why, 0)
             exc[src][why] += 1
             if work_type == "remote":
+                reasons = remote_excluded.setdefault(src, {})
+                reasons[why] = reasons.get(why, 0) + 1
                 remote_exc[why] = remote_exc.get(why, 0) + 1
             continue
         per.setdefault(src, []).append(lag)
-        if work_type == "remote" and src not in ESTIMATE_NOTES:
-            remote.append(lag)
+        if work_type == "remote":
+            if src in ESTIMATE_NOTES:
+                reasons = remote_excluded.setdefault(src, {})
+                reasons["estimate"] = reasons.get("estimate", 0) + 1
+            else:
+                remote_per.setdefault(src, []).append(lag)
+                remote.append(lag)
     sources = sorted(set(per) | set(exc))
     by_source = {s: _summary(per.get(s, []), exc.get(s, {}), late_after_min) for s in sources}
     for s, note in ESTIMATE_NOTES.items():
@@ -117,4 +126,12 @@ def compute(rows: Iterable[tuple], since: Optional[datetime] = None,
     remote_sum = _summary(remote, remote_exc, late_after_min)
     remote_sum["note"] = ("measured sources only; " + ", ".join(sorted(ESTIMATE_NOTES))
                           + " are estimates and appear only in by_source")
-    return {"by_source": ordered, "remote_all_sources": remote_sum}
+    remote_by_source = {}
+    for src in sorted(set(remote_per) | set(remote_excluded)):
+        vals = remote_per.get(src, [])
+        summary = _summary(vals, remote_excluded.get(src, {}), late_after_min)
+        summary["within_15m"] = sum(v <= 15 for v in vals)
+        summary["over_120m"] = sum(v > 120 for v in vals)
+        remote_by_source[src] = summary
+    return {"by_source": ordered, "remote_all_sources": remote_sum,
+            "remote_by_source": remote_by_source}

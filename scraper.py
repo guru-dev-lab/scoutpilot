@@ -1338,6 +1338,9 @@ LI_FREE_PAGES = 2
 LI_FREE_GAP = 6.0
 LI_FREE_WINDOW_SECONDS = 900
 LI_FREE_WINDOW_MAX = 24 * 3600    # after a long rest, read back at most a day
+LI_FREE_PACE_MIN = 600.0          # learned gap between passes: floor 10 min
+LI_FREE_PACE_MAX = 3600.0         # ... ceiling 60 min
+LI_FREE_PACE_CLEAN = 3            # clean passes in a row before the gap shrinks
 LI_FREE_MAX_TITLES = 12           # longer OR lists rotate through the titles
 LI_FREE_REST_FIRST = 1800.0
 LI_FREE_REST_MAX = 6 * 3600.0
@@ -1481,6 +1484,16 @@ async def linkedin_free_pass(profiles: list) -> dict:
     now = _time.monotonic()
     if now < _LI_FREE["until"]:
         return {"resting_min": round((_LI_FREE["until"] - now) / 60)}
+    # v2.67.2 learned pace. Measured 18 Dec: 1 request at 18:28 answered (8 new),
+    # the next 10 min later drew 429 on its first request. The gap between
+    # passes doubles on each refusal (10 -> 20 -> 40 -> 60 min) and shrinks by a
+    # quarter only after LI_FREE_PACE_CLEAN clean passes in a row, so it settles
+    # at the fastest pace LinkedIn tolerates from this address.
+    gap = float(_LI_FREE.get("gap") or LI_FREE_PACE_MIN)
+    since = _time.time() - float(_LI_FREE.get("last_try_wall") or 0)
+    if since < gap - 5:
+        return {"pacing_min": round((gap - since) / 60)}
+    _LI_FREE["last_try_wall"] = _time.time()
     _LI_FREE["cycle"] += 1
     cycle = _LI_FREE["cycle"]
     stats = _Counter()
@@ -1496,6 +1509,9 @@ async def linkedin_free_pass(profiles: list) -> dict:
                 titles.append(t)
     if not titles:
         return {"inserted": 0, "blocked": None}
+    # Every current title's key, taken BEFORE rotation slices the list, so a
+    # legacy cursor seeds every group and not only the one searched now.
+    all_keys = [t.lower() for t in titles]
     if len(titles) > LI_FREE_MAX_TITLES:
         start = (cycle * LI_FREE_MAX_TITLES) % len(titles)
         titles = [titles[(start + i) % len(titles)] for i in range(LI_FREE_MAX_TITLES)]
@@ -1514,11 +1530,20 @@ async def linkedin_free_pass(profiles: list) -> dict:
     # groups rotate, so each title keeps its own last good search and the window
     # reaches back to the OLDEST one among the titles asked now.
     title_ok = _LI_FREE.setdefault("title_ok", {})
-    fallback = float(_LI_FREE.get("last_ok_wall") or 0)
-    lasts = [float(title_ok.get(t.lower()) or fallback) for t in titles]
-    last_ok = min(lasts) if all(lasts) else 0.0
-    window = (int(min(LI_FREE_WINDOW_MAX, max(LI_FREE_WINDOW_SECONDS, started_wall - last_ok + 300)))
-              if last_ok else 3600)
+    # A title never searched reads back the first-pass hour - never just to the
+    # last pass, which may have searched a different group.
+    initial = started_wall - (3600 - 300)
+    legacy = float(_LI_FREE.get("last_ok_wall") or 0)
+    if legacy and not title_ok:
+        # One-time migration from the single pre-per-title cursor: seed EVERY
+        # group from it. With rotation that cursor may belong to another group,
+        # so then no group gets less than the first-pass hour.
+        seed = legacy if len(all_keys) <= LI_FREE_MAX_TITLES else min(legacy, initial)
+        title_ok.update(dict.fromkeys(all_keys, seed))
+    # Mixed new and old titles: the OLDEST gap wins, so nobody's gap is cut.
+    last_ok = min(float(title_ok.get(t.lower()) or initial) for t in titles)
+    window = int(round(min(LI_FREE_WINDOW_MAX,
+                           max(LI_FREE_WINDOW_SECONDS, started_wall - last_ok + 300))))
     stats["window_min"] = round(window / 60)
     rows = await scrape_linkedin_guest(query, "United States", profiles[0].get("id"), pages=pages,
                                        work_type="remote", seconds=window, strict=stats)
@@ -1550,11 +1575,25 @@ async def linkedin_free_pass(profiles: list) -> dict:
         _LI_FREE["strikes"] += 1
         _LI_FREE["until"] = _time.monotonic() + rest
         stats["rest_min"] = round(rest / 60)
+        _LI_FREE["gap"] = min(LI_FREE_PACE_MAX, gap * 2)     # learned pace slows
+        _LI_FREE["clean"] = 0
     elif stats["200"] and not stats["error"]:
         _LI_FREE["strikes"] = 0
-        _LI_FREE["last_ok_wall"] = started_wall
-        for t in titles:
-            title_ok[t.lower()] = started_wall
+        _LI_FREE["clean"] = int(_LI_FREE.get("clean") or 0) + 1
+        if _LI_FREE["clean"] >= LI_FREE_PACE_CLEAN:        # ... and speeds up slowly
+            _LI_FREE["gap"] = max(LI_FREE_PACE_MIN, gap * 0.75)
+            _LI_FREE["clean"] = 0
+        if stats.get("saturated"):
+            # The window held more than the budget read: these titles are NOT
+            # covered. Keep each cursor (a new title keeps the first-pass hour)
+            # so the next pass reads back over the same gap, up to the 1-day cap.
+            for t in titles:
+                title_ok.setdefault(t.lower(), initial)
+        else:
+            _LI_FREE["last_ok_wall"] = started_wall
+            for t in titles:
+                title_ok[t.lower()] = started_wall
+    stats["next_gap_min"] = round(float(_LI_FREE.get("gap") or LI_FREE_PACE_MIN) / 60)
     logger.info(f"[LinkedIn] free pass {cycle} done: inserted={inserted} blocked={blocked} "
                 f"stats={dict(stats)}")
     _rest_store.save("linkedin", {"state": _LI_FREE})

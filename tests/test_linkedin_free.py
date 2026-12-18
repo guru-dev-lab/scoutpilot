@@ -16,6 +16,7 @@ import httpx
 import scraper as s
 
 s.LI_FREE_GAP = 0
+s.LI_FREE_PACE_MIN = s.LI_FREE_PACE_MAX = 0   # pacing tested on its own (test 16)
 NOW = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 TERMS = ["Data Analyst", "BI Analyst", "Analytics Analyst", "Reporting Analyst"]
 
@@ -193,3 +194,90 @@ assert out.get("saturated") == 1 and len(calls) == 2, out
 out, calls, _ = run(lambda req, n: httpx.Response(200, text="".join(card(500 + n * 10 + i) for i in range(4))), PROFILES)
 assert not out.get("saturated"), out
 print("OK: a full budget of full pages is flagged as saturated")
+
+
+# 13-15 (patch 14 rebased onto title_ok): each starts from a clean cursor state
+# and a frozen wall clock, so none depends on the passes above.
+def fresh(**kw):
+    for k in ("title_ok", "last_ok_wall", "last_try_wall", "gap", "clean"):
+        s._LI_FREE.pop(k, None)
+    s._LI_FREE.update(until=0.0, strikes=0, cycle=-1, **kw)
+
+
+def window_at(t, handler, terms=TERMS):
+    s._LI_FREE.pop("last_try_wall", None)     # frozen clock: pacing not under test
+    with patch("time.time", return_value=t):
+        out, calls, _ = run(handler, PROFILES, terms=terms)
+    return calls[0].url.params["f_TPR"], calls, out
+
+
+def asked_titles(calls):
+    return [t.strip('"') for t in calls[0].url.params["keywords"].split(" OR ")]
+
+
+groups = [f"Role {i}" for i in range(2 * s.LI_FREE_MAX_TITLES)]
+epoch = time.time()
+
+# 13. a group never searched reads back one hour, not to the last pass of the
+#     other group; mixed new and old titles keep the OLDEST gap.
+fresh()
+w1, c1, _ = window_at(epoch, empty, groups)                # group A
+w2, c2, _ = window_at(epoch + 600, empty, groups)          # group B, never searched
+w3, c3, _ = window_at(epoch + 1200, empty, groups)         # group A again
+assert not set(asked_titles(c1)) & set(asked_titles(c2)) and asked_titles(c3) == asked_titles(c1)
+assert [w1, w2, w3] == ["r3600", "r3600", "r1500"], [w1, w2, w3]
+fresh(title_ok={"data analyst": epoch - 7200})             # one old title, three new
+assert window_at(epoch, empty)[0] == "r7500"
+fresh(title_ok={"data analyst": epoch - 60})               # one fresh title, three new
+assert window_at(epoch, empty)[0] == "r3600"
+print("OK: an unseen group reads back an hour; mixed titles keep the oldest gap")
+
+# 14. legacy last_ok_wall with no title_ok: EVERY group (not just the one
+#     searched) is seeded once, so the second group keeps the old gap too.
+fresh(last_ok_wall=epoch - 7200)
+w1, c1, _ = window_at(epoch, empty, groups)
+assert w1 == "r7500", w1
+assert set(s._LI_FREE["title_ok"]) == {g.lower() for g in groups}, sorted(s._LI_FREE["title_ok"])
+w2, c2, _ = window_at(epoch + 600, empty, groups)
+assert not set(asked_titles(c1)) & set(asked_titles(c2))
+assert w2 == "r8100", w2                                    # not r3600, not r900
+fresh(last_ok_wall=epoch - 60)                              # recent legacy, rotating titles
+assert window_at(epoch, empty, groups)[0] == "r3600"
+print("OK: legacy cursor seeds every rotating group once, never below the first-pass hour")
+
+# 15. a saturated pass does not advance any title (a new title keeps the
+#     first-pass hour), so the next pass reads back over the same gap.
+fresh(title_ok={"data analyst": epoch - 7200, "bi analyst": epoch - 7200})
+w, _, out = window_at(epoch, page)
+assert w == "r7500" and out.get("saturated") == 1, (w, out)
+ok = s._LI_FREE["title_ok"]
+assert ok["data analyst"] == ok["bi analyst"] == epoch - 7200, ok
+assert ok["analytics analyst"] == ok["reporting analyst"] == epoch - 3300, ok
+assert "last_ok_wall" not in s._LI_FREE
+w, _, out = window_at(epoch + 600, page)
+assert w == "r8100" and out.get("saturated") == 1, (w, out)
+w, _, out = window_at(epoch + 1200, empty)                  # not saturated: now covered
+assert w == "r8700" and not out.get("saturated"), (w, out)
+assert set(s._LI_FREE["title_ok"].values()) == {epoch + 1200}, s._LI_FREE["title_ok"]
+assert window_at(epoch + 1800, empty)[0] == "r900"
+print("OK: a saturated pass holds every title's cursor until a pass is not saturated")
+
+# 16. v2.67.2 learned pace: a refusal doubles the gap between passes; a pass
+#     inside the gap makes no request; 3 clean passes shrink it by a quarter.
+s.LI_FREE_PACE_MIN, s.LI_FREE_PACE_MAX = 600.0, 3600.0
+s._LI_FREE.update(until=0.0, strikes=0, gap=600.0, clean=0, last_try_wall=0)
+out, calls, _ = run(lambda req, n: httpx.Response(429), PROFILES)
+assert s._LI_FREE["gap"] == 1200.0 and out["next_gap_min"] == 20, out
+s._LI_FREE["until"] = 0.0                      # rest over, but the gap is not
+out, calls, _ = run(lambda req, n: httpx.Response(200, text=""), PROFILES)
+assert calls == [] and out.get("pacing_min") == 20, out
+for i in range(3):
+    s._LI_FREE["last_try_wall"] = 0
+    out, calls, _ = run(lambda req, n: httpx.Response(200, text=""), PROFILES)
+    assert len(calls) == 1, out
+assert s._LI_FREE["gap"] == 900.0, s._LI_FREE["gap"]
+s._LI_FREE.update(gap=3600.0, last_try_wall=0)
+run(lambda req, n: httpx.Response(429), PROFILES)
+assert s._LI_FREE["gap"] == 3600.0                   # capped at 60 min
+s.LI_FREE_PACE_MIN = s.LI_FREE_PACE_MAX = 0
+print("OK: learned pace slows on refusal, waits, and speeds up after 3 clean passes")

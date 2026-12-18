@@ -19,6 +19,7 @@ import rest_store
 import scraper as s
 
 s.LI_FREE_GAP = 0
+s.LI_FREE_PACE_MIN = s.LI_FREE_PACE_MAX = 0   # pacing tested in test_linkedin_free 16
 
 # 1. rest_store round trip: monotonic in, monotonic out, wall clock on disk.
 rest_store.save("workday", {"acme.wd1.myworkdayjobs.com": {"until": time.monotonic() + 3600, "strikes": 2}})
