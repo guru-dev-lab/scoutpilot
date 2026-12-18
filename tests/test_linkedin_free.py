@@ -97,3 +97,13 @@ s._LI_FREE["until"] = 0
 out, calls, _ = run(lambda req,n: httpx.Response(200,text='<html><form action="/checkpoint/challenge"></form></html>'), PROFILES)
 assert len(calls) == 1 and out["blocked"] and out["rest_min"] == 60
 print("OK: timeout accounting, redirect and challenge stop")
+
+# v2.64.1: after a refusal the next pass spends half the budget.
+s._LI_FREE.update(until=0, strikes=1)
+out, calls, _ = run(ok, PROFILES)
+assert len(calls) == s.LI_FREE_MAX_REQUESTS // 2 == out["budget"], (len(calls), out)
+assert s._LI_FREE["strikes"] == 0
+s._LI_FREE.update(until=0, strikes=5)
+out, calls, _ = run(ok, PROFILES)
+assert len(calls) == 2, len(calls)
+print("OK: budget halves per strike (floor 2), clean pass restores it")

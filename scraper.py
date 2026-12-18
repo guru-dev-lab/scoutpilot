@@ -505,6 +505,37 @@ def _normalize_job(row: dict, source: str, profile_id: Optional[int] = None) -> 
 _jobspy_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jobspy")
 
 
+def _jobspy_with_times(**kwargs):
+    """Called only in the single-worker JobSpy pool, including after timeout."""
+    if "indeed" not in kwargs["site_name"]:
+        return scrape_jobs(**kwargs)
+    import jobspy
+    original = jobspy.Indeed
+    stamps = {}
+
+    class TimedIndeed(original):
+        def _process_job(self, job):
+            post = super()._process_job(job)
+            if post is not None:
+                stamp = datetime.fromtimestamp(job["datePublished"] / 1000, timezone.utc)
+                stamps[post.job_url] = stamp.isoformat()
+            return post
+
+    # JobSpy 1.1.82 builds its scraper map inside scrape_jobs. Capture the
+    # original milliseconds before it returns only a date, even on mixed runs.
+    jobspy.Indeed = TimedIndeed
+    try:
+        frame = scrape_jobs(**kwargs)
+    finally:
+        jobspy.Indeed = original
+    if stamps and frame is not None and not frame.empty:
+        times = frame["job_url"].map(stamps)
+        matched = frame["site"].eq("indeed") & times.notna()
+        frame["date_posted"] = frame["date_posted"].astype(object)
+        frame.loc[matched, "date_posted"] = times[matched]
+    return frame
+
+
 async def scrape_jobspy(
     search_term: str,
     location: str = "",
@@ -563,7 +594,7 @@ async def scrape_jobspy(
                 logger.info(f"[JobSpy] using residential proxy for {sites}")
 
             logger.info(f"[JobSpy] Starting: term='{search_term}' loc='{location}' sites={sites}")
-            results = scrape_jobs(**kwargs)
+            results = _jobspy_with_times(**kwargs)
             count = len(results) if results is not None and not results.empty else 0
             if count == 0:
                 logger.warning(f"[JobSpy] EMPTY for '{search_term}' @ '{location}' sites={sites} — possible rate limit or IP block")
@@ -1284,10 +1315,13 @@ async def scrape_linkedin_guest(
 # pages), so: remote only, posted in the last hour, at most LI_FREE_MAX_REQUESTS
 # a pass, one at a time, LI_FREE_GAP apart; the first block rests LinkedIn
 # (30 min doubling to 6 h, cleared by a clean pass).
-LI_FREE_MAX_REQUESTS = 10
+# v2.64.1, measured live: first pass got 7 x 200 (70 cards, 28 new) then a 429
+# on request 8 at 3 s spacing. So: 6 a pass, 6 s apart, and after a refusal the
+# budget halves per strike until a clean pass clears it.
+LI_FREE_MAX_REQUESTS = 6
 LI_FREE_TERMS_PER_PROFILE = 3
 LI_FREE_PAGES = 2
-LI_FREE_GAP = 3.0
+LI_FREE_GAP = 6.0
 LI_FREE_WINDOW_SECONDS = 3600
 LI_FREE_REST_FIRST = 1800.0
 LI_FREE_REST_MAX = 6 * 3600.0
@@ -1311,6 +1345,8 @@ async def linkedin_free_pass(profiles: list) -> dict:
         # each pass; otherwise later profiles would never be searched.
         lead = cycle % len(profiles)
         profiles = profiles[lead:] + profiles[:lead]
+    budget = max(2, LI_FREE_MAX_REQUESTS >> _LI_FREE["strikes"])
+    stats["budget"] = budget
     for profile in profiles:
         terms = [t for t in (_build_profile_terms(profile) or [profile.get("title", "")]) if t]
         if not terms:
@@ -1318,9 +1354,9 @@ async def linkedin_free_pass(profiles: list) -> dict:
         k = min(LI_FREE_TERMS_PER_PROFILE, len(terms))
         start = (cycle * k) % len(terms)
         for term in [terms[(start + i) % len(terms)] for i in range(k)]:
-            if stats["requests"] >= LI_FREE_MAX_REQUESTS or stats.get("blocked"):
+            if stats["requests"] >= budget or stats.get("blocked"):
                 break
-            pages = max(1, min(LI_FREE_PAGES, LI_FREE_MAX_REQUESTS - stats["requests"]))
+            pages = max(1, min(LI_FREE_PAGES, budget - stats["requests"]))
             rows = await scrape_linkedin_guest(term, "United States", profile.get("id"), pages=pages,
                                                work_type="remote", seconds=LI_FREE_WINDOW_SECONDS,
                                                strict=stats)

@@ -29,9 +29,10 @@ _AI_BAND_HIGH = 75
 # site and i dont like that.. its like easy apply".
 SIGNUP_WALL_SOURCES = ("himalayas", "himalayas_rss", "jobicy", "jobicy_rss")
 
-BUILD_VERSION = "2.64.0"
+BUILD_VERSION = "2.64.1"
 BUILD_DATE = "2026-12-17"
 RECENT_CHANGES = [
+    {"version": "2.64.1", "date": "2026-12-18", "status": "active", "change": "LinkedIn pace, measured: the first free pass got 7 good answers (70 jobs seen, 28 new) and then a slow-down (429) on request 8 at 3 seconds apart. Now 6 requests a pass, 6 seconds apart, and after a slow-down the next passes use half the budget until a clean pass. New read-only check /api/debug/ua-matrix sends the same request as ScoutPilot, as desktop Chrome and as bare Python, so a source that refuses us (TheMuse 403, Rippling 403 on every company, Workable 429) can be tested for whether it filters on identity before anything is disguised."},
     {"version": "2.64.0", "date": "2026-12-18", "status": "active", "change": "LinkedIn is back without a proxy, owner's request. A probe from Railway's own address on 18 Dec got a normal answer with 10 jobs (in September it was refused). One small pass every 5 minutes: remote jobs posted in the last hour, at most 10 requests, one at a time, 3 seconds apart, search titles and the leading profile rotating each pass. The first sign of refusal (error status, a redirect, a login or challenge page) stops the pass and rests LinkedIn 30 minutes, doubling up to 6 hours; a clean pass clears it. Hybrid and onsite LinkedIn stay proxy-only. Rows are board rows, as before. Every pass logs one [LinkedIn] free pass line. Built with Codex, who reviewed it and added the timeout, redirect and challenge guards."},
     {"version": "2.63.1", "date": "2026-12-18", "status": "active", "change": "Diagnostics only: Workday refused about 85% of companies, but from the same server a plain request to a refused company (NVIDIA) answered 200 with 2,000 jobs. A new read-only route tests which part of our request draws the refusal (identification text, request body, accept header), and the probe may now make one request to LinkedIn's public guest job search to see whether free LinkedIn works from Railway at all."},
     {"version": "2.63.0", "date": "2026-12-18", "status": "active", "change": "Owner: jobs older than 3 days are deleted outright (the table held 36,267 rows while the board shows 2 days). A job now goes when it was POSTED or FOUND more than 3 days ago (date-only postings count from the end of that day); saved and applied jobs are always kept. A posting older than 3 days is refused at insert, so a company board that still lists it cannot bring it back as new on the next sweep. The cleanup already runs hourly. The 12-hour Indeed deep pass now asks for 3 days, not 7, and the board Time filter drops the 7- and 30-day options."},
@@ -1490,7 +1491,7 @@ def _validate_xhire_jwt(token: str) -> bool:
 class AuthMiddleware(BaseHTTPMiddleware):
     """Block all routes except /login when SITE_PASSWORD is set and user has no session."""
 
-    OPEN_PATHS = {"/login", "/favicon.ico", "/healthz", "/api/test-sources", "/api/debug/scrape-log", "/api/debug/sources", "/api/debug/outbound-ip", "/api/debug/storage", "/api/debug/storage-reclaim", "/api/debug/pipeline", "/api/status", "/api/ats-pages", "/api/debug/ats-probe", "/api/debug/workday-raw", "/api/debug/workday-matrix", "/api/debug/workday-root", "/api/debug/workday-find", "/api/debug/profile", "/api/debug/http-probe", "/api/debug/builtin-probe", "/api/debug/freshness"}
+    OPEN_PATHS = {"/login", "/favicon.ico", "/healthz", "/api/test-sources", "/api/debug/scrape-log", "/api/debug/sources", "/api/debug/outbound-ip", "/api/debug/storage", "/api/debug/storage-reclaim", "/api/debug/pipeline", "/api/status", "/api/ats-pages", "/api/debug/ats-probe", "/api/debug/workday-raw", "/api/debug/workday-matrix", "/api/debug/ua-matrix", "/api/debug/workday-root", "/api/debug/workday-find", "/api/debug/profile", "/api/debug/http-probe", "/api/debug/builtin-probe", "/api/debug/freshness"}
 
     async def dispatch(self, request: Request, call_next):
         # If no password configured, let everything through
@@ -3240,6 +3241,41 @@ async def api_http_probe(url: str = Query(...), method: str = Query("GET"),
             "body": (r.text[max(0, r.text.find(find) - 200):][:int(request_max)] if find and find in r.text
                      else r.text[:int(request_max)]),
             "find_hits": (r.text.count(find) if find else None)}
+
+
+@app.get("/api/debug/ua-matrix")
+async def api_ua_matrix(url: str = Query(...), method: str = Query("GET")):
+    """v2.64.1: does a refusing source filter on who we say we are? The same
+    request under three identities (ours, a full desktop Chrome, bare
+    python-httpx), 2 s apart, from Railway. Status, final URL, size and the
+    first 200 bytes each. Read-only; same style of allowlist as http-probe."""
+    import httpx
+    from urllib.parse import urlparse
+    from ats_scraper import no_cookie_jar, HTTP_HEADERS
+    host = (urlparse(url).hostname or "").lower()
+    allowed = ("themuse.com", "rippling.com", "workable.com", "myworkdayjobs.com",
+               "linkedin.com", "builtin.com", "bamboohr.com")
+    if url[:8] != "https://" or not any(host == a or host.endswith("." + a) for a in allowed):
+        return JSONResponse({"error": "host not allowed"}, status_code=400)
+    chrome = {
+        "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+        "Accept": "application/json, text/plain, text/html, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    identities = {"scoutpilot": dict(HTTP_HEADERS), "chrome": chrome, "python": {}}
+    out = {}
+    for name, headers in identities.items():
+        try:
+            async with httpx.AsyncClient(timeout=20, cookies=no_cookie_jar(),
+                                         follow_redirects=True, headers=headers) as c:
+                r = await (c.post(url, json={}) if method.upper() == "POST" else c.get(url))
+            out[name] = {"status": r.status_code, "final_url": str(r.url)[:120],
+                         "bytes": len(r.content), "head": r.text[:200]}
+        except Exception as e:
+            out[name] = {"error": str(e)[:160]}
+        await asyncio.sleep(2)
+    return {"url": url, "results": out}
 
 
 @app.get("/api/debug/workday-find")
