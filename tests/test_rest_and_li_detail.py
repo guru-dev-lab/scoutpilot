@@ -84,27 +84,34 @@ def site(req):
     return httpx.Response(200, text="")   # search: no cards
 
 
-# 2. details first: the two best rows (90, 80) read; 30 is below the bar.
+
+def views_of(calls):
+    return [c[-3:] for c in calls if "/jobs/view/" in c]
+
+
+# 2. v2.67.0: the search runs first; when it was a single request, ONE job page
+#    of the best new row (relevance >= 70) is read. 90 first, then 80; 30 never.
 asyncio.run(seed())
 s._LI_DETAIL_TRIED.clear()
 s._LI_FREE.update(until=0.0, strikes=0, cycle=0)
 out, calls = run(site)
-views = [c for c in calls if "/jobs/view/" in c]
-assert [v[-3:] for v in views] == ["111", "222"], views
-assert out["requests"] == len(calls) <= out["budget"] and out["detail"] == 2, out
+assert views_of(calls) == ["111"] and "jobs-guest" in calls[0], calls
+assert out["requests"] == len(calls) == 2 <= out["budget"] and out["detail"] == 1, out
+out2, calls2 = run(site)
+assert views_of(calls2) == ["222"], calls2
 r = asyncio.run(rows())
 assert r["111"]["is_direct_apply"] == 1 and r["111"]["description"].startswith("We need")
 assert r["111"]["scored_at"] is None, "re-scored with the description"
 assert r["222"]["is_direct_apply"] == 0 and r["222"]["description"], "Easy Apply stays a board row"
 assert r["333"]["description"] == ""
-assert out.get("detail_offsite") == 1 and out.get("detail_easy_apply") == 1
-print("OK: job pages of the best new rows read, offsite -> direct apply, Easy Apply stays a board row")
+assert out.get("detail_offsite") == 1 and out2.get("detail_easy_apply") == 1
+print("OK: one job page per pass after the search, best rows first, offsite -> direct apply")
 
-# 3. a row is never read twice; nothing left -> searches get the whole budget.
+# 3. a row is never read twice, and a row under 70 is never read.
 out, calls = run(site)
-assert not [c for c in calls if "/jobs/view/" in c], calls
+assert views_of(calls) == [], calls
 
-# 4. a login wall on a job page stops the pass and rests LinkedIn.
+# 4. a login wall stops the pass and rests LinkedIn; the rest is saved.
 asyncio.run(seed())
 s._LI_DETAIL_TRIED.clear()
 s._LI_FREE.update(until=0.0, strikes=0)
@@ -112,48 +119,41 @@ out, calls = run(lambda req: httpx.Response(200, text='<html><form id="authwall"
 assert len(calls) == 1 and out["blocked"] == "challenge" and out["rest_min"] == 30, (calls, out)
 saved = rest_store.load("linkedin")["state"]
 assert saved["until"] - time.monotonic() > 29 * 60, "LinkedIn rest written to disk"
-print("OK: a login wall on a job page rests LinkedIn, and the rest is saved for the next boot")
+print("OK: a login wall rests LinkedIn, and the rest is saved for the next boot")
 
-# 5. v2.66.1: a real job page carries a sign-in pop-up (session_password) next
-#    to the description - that is a job page, not a block.
+# 5. v2.66.1: a real job page carries a sign-in pop-up next to the description.
 MODAL_PAGE = ('<html><form class="sign-in-modal"><input name="session_password"></form>'
               + OFFSITE_PAGE[6:])
 asyncio.run(seed())
 s._LI_DETAIL_TRIED.clear()
 s._LI_FREE.update(until=0.0, strikes=0)
 out, calls = run(lambda req: httpx.Response(200, text=MODAL_PAGE if "/jobs/view/" in str(req.url) else ""))
-assert not out.get("blocked") and out.get("detail_offsite") == 2, out
+assert not out.get("blocked") and out.get("detail_offsite") == 1, out
 print("OK: sign-in pop-up on a real job page is not a block")
 
-# 6. Codex review: redirect hops are counted, and a gone (404) page still waits
-#    the gap before the next request.
-asyncio.run(seed())
-s._LI_DETAIL_TRIED.clear()
-s._LI_FREE.update(until=0.0, strikes=0)
-s.LI_FREE_GAP = 0.05
-def hop(req):
-    u = str(req.url)
-    if u.endswith("/jobs/view/111"):
-        return httpx.Response(301, headers={"location": "https://www.linkedin.com/jobs/view/111/x"})
-    if "/jobs/view/111/x" in u:
-        return httpx.Response(200, text=OFFSITE_PAGE)
-    if "/jobs/view/222" in u:
-        return httpx.Response(404, text="")
-    return httpx.Response(200, text="")
-t0 = time.monotonic()
-out, calls = run(hop)
-views = [c for c in calls if "/jobs/view/" in c]
-assert len(views) == 2 and not any(c.endswith("/x") for c in calls), "redirect never followed"
-assert out["requests"] == len(calls), (out, calls)
-assert out["detail_gone"] == 1 and out["detail_moved"] == 1, out
-assert time.monotonic() - t0 >= 0.05, "gap kept between detail requests"
+# 6. redirects are never followed; another job page = skip (never hide on a
+#    guess, Codex review of 2.66.2); only expired_jd_redirect hides; 404 hides.
+def redirect_to(loc):
+    def h(req):
+        if "/jobs/view/" in str(req.url):
+            return httpx.Response(301, headers={"location": loc})
+        return httpx.Response(200, text="")
+    return h
+for loc, hidden in (("https://www.linkedin.com/jobs/view/111/x", False),
+                    ("https://www.linkedin.com/jobs/search?somewhere=else", False),
+                    ("https://www.linkedin.com/jobs/search?trk=expired_jd_redirect", True)):
+    asyncio.run(seed())
+    s._LI_DETAIL_TRIED.clear()
+    s._LI_FREE.update(until=0.0, strikes=0)
+    out, calls = run(redirect_to(loc))
+    assert not any("/x" in c or "somewhere" in c or "expired" in c for c in calls), "never followed"
+    assert out["requests"] == len(calls) == 2, (out, calls)
+    assert (out.get("detail_gone") == 1) == hidden and (out.get("detail_moved") == 1) != hidden, (loc, out)
 
-# 7. a redirect to the login wall is a block (not followed).
+# 7. a redirect to the login wall is a block.
 asyncio.run(seed())
 s._LI_DETAIL_TRIED.clear()
 s._LI_FREE.update(until=0.0, strikes=0)
-out, calls = run(lambda req: httpx.Response(
-    302, headers={"location": "https://www.linkedin.com/authwall?trk=x"}) if "/jobs/view/" in str(req.url)
-    else httpx.Response(200, text=""))
-assert len(calls) == 1 and out["blocked"] == 302, (calls, out)
-print("OK: redirects never followed (one request per row), login redirect = block, spacing kept")
+out, calls = run(redirect_to("https://www.linkedin.com/authwall?trk=x"))
+assert len(calls) == 2 and out["blocked"] == 302, (calls, out)
+print("OK: redirects never followed, unknown target skipped, only expiry hides, login redirect = block")

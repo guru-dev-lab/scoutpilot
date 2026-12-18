@@ -1139,6 +1139,8 @@ async def scrape_linkedin_guest(
     }
     if work_type and work_type in _LI_WORK_TYPES:
         params_base["f_WT"] = _LI_WORK_TYPES[work_type]
+    if strict is not None:
+        params_base["sortBy"] = "DD"   # v2.67.0: newest first, so the pass can stop at a known card
 
     client_kwargs: dict = {"timeout": 30, "headers": headers,
                            "follow_redirects": strict is None}
@@ -1166,6 +1168,9 @@ async def scrape_linkedin_guest(
                     strict[str(resp.status_code)] += 1
                     if resp.status_code != 200 or "jobs-guest" not in str(resp.url):
                         strict["blocked"] = resp.status_code if resp.status_code != 200 else 302
+                        _ra = (resp.headers.get("retry-after") or "").strip()
+                        if _ra.isdigit():
+                            strict["retry_after"] = int(_ra)   # Codex: honour it
                         logger.warning(f"[LinkedInGuest] free mode: HTTP {resp.status_code} "
                                        f"at {str(resp.url)[:80]} - stopping")
                         break
@@ -1296,6 +1301,11 @@ async def scrape_linkedin_guest(
                 empty_streak = empty_streak + 1 if page_new == 0 else 0
                 if empty_streak >= 2:
                     break
+                # v2.67.0 free mode: every card on a page is read; the next page
+                # only when this one was full and still had something new
+                # (newest-first order is not proven strict - Codex review).
+                if strict is not None and (len(cards) < 10 or page_new == 0):
+                    break
 
                 await asyncio.sleep(LI_FREE_GAP if strict is not None else 1.0)  # polite between pages
     except Exception as e:
@@ -1318,11 +1328,17 @@ async def scrape_linkedin_guest(
 # v2.64.1, measured live: first pass got 7 x 200 (70 cards, 28 new) then a 429
 # on request 8 at 3 s spacing. So: 6 a pass, 6 s apart, and after a refusal the
 # budget halves per strike until a clean pass clears it.
-LI_FREE_MAX_REQUESTS = 6
-LI_FREE_TERMS_PER_PROFILE = 3
+# v2.67.0 "new only" (owner, 18 Dec: older jobs are dropped anyway): ONE search
+# for all profile titles at once ("A" OR "B" ...), newest first, posted in the
+# last 15 minutes, every 10 minutes (overlap so nothing slips between passes),
+# stopping at the first card we already have. ~6 requests an hour in total
+# instead of per-title bursts (which drew 429 after 2-7 requests).
+LI_FREE_MAX_REQUESTS = 3          # 1 job-page check + up to 2 search pages
 LI_FREE_PAGES = 2
 LI_FREE_GAP = 6.0
-LI_FREE_WINDOW_SECONDS = 3600
+LI_FREE_WINDOW_SECONDS = 900
+LI_FREE_WINDOW_MAX = 24 * 3600    # after a long rest, read back at most a day
+LI_FREE_MAX_TITLES = 12           # longer OR lists rotate through the titles
 LI_FREE_REST_FIRST = 1800.0
 LI_FREE_REST_MAX = 6 * 3600.0
 _LI_FREE = {"until": 0.0, "strikes": 0, "cycle": 0}
@@ -1334,8 +1350,9 @@ _LI_FREE.update(_rest_store.load("linkedin").get("state") or {})   # v2.66.0
 # left of its budget (at most LI_FREE_DETAIL_MAX) reading the job pages of the
 # best new LinkedIn rows: employer-site apply -> direct apply; Easy Apply stays a
 # board row; the description feeds scoring. Same budget, same breaker.
-LI_FREE_DETAIL_MAX = 2
+LI_FREE_DETAIL_MAX = 1
 LI_FREE_DETAIL_HOURS = 3
+LI_FREE_DETAIL_MIN_RELEVANCE = 70
 _LI_DETAIL_TRIED: set = set()
 _LI_BLOCK_MARKERS = ("/checkpoint/challenge", "/uas/login", 'id="authwall"',
                      'name="session_password"')
@@ -1348,10 +1365,10 @@ async def _li_free_details(n: int, stats) -> None:
         cur = await db.execute(
             "SELECT id, source_url FROM jobs WHERE source = 'linkedin' "
             "AND (description IS NULL OR description = '') AND status NOT IN ('hidden') "
-            "AND scored_at IS NOT NULL AND scored_at != '' AND relevance_score >= 50 "
+            "AND scored_at IS NOT NULL AND scored_at != '' AND relevance_score >= ? "
             "AND datetime(substr(first_seen_at, 1, 19)) >= datetime('now', ?) "
             "ORDER BY relevance_score DESC, first_seen_at DESC LIMIT 20",
-            (f"-{LI_FREE_DETAIL_HOURS} hours",))
+            (LI_FREE_DETAIL_MIN_RELEVANCE, f"-{LI_FREE_DETAIL_HOURS} hours"))
         rows = [dict(r) for r in await cur.fetchall()
                 if r["id"] not in _LI_DETAIL_TRIED and r["source_url"]][:n]
     finally:
@@ -1387,11 +1404,13 @@ async def _li_free_details(n: int, stats) -> None:
                     stats["blocked"] = 302
                     logger.warning(f"[LinkedIn] detail: redirect to {loc[:80]} - stopping")
                     break
-                if "/jobs/view/" in loc and "expired_jd_redirect" not in loc:
-                    stats["detail_moved"] += 1
+                if "expired_jd_redirect" in loc:
+                    await update_job_status(row["id"], "hidden")
+                    stats["detail_gone"] += 1
                     continue
-                await update_job_status(row["id"], "hidden")
-                stats["detail_gone"] += 1
+                # Anything else (another job page, unknown target): skip this
+                # pass, never hide a job on a guess (Codex review of 2.66.2).
+                stats["detail_moved"] += 1
                 continue
             final = str(resp.url)
             if resp.status_code == 404:
@@ -1446,40 +1465,57 @@ async def linkedin_free_pass(profiles: list) -> dict:
     stats = _Counter()
     inserted = 0
     profiles = list(profiles or [])
-    if profiles:
-        # The budget runs out after ~2 profiles, so a different profile leads
-        # each pass; otherwise later profiles would never be searched.
-        lead = cycle % len(profiles)
-        profiles = profiles[lead:] + profiles[:lead]
-    budget = max(2, LI_FREE_MAX_REQUESTS >> _LI_FREE["strikes"])
-    stats["budget"] = budget
-    try:
-        await _li_free_details(min(LI_FREE_DETAIL_MAX, budget // 3), stats)
-    except Exception as e:
-        logger.warning(f"[LinkedIn] detail step skipped: {e}")
+    # Every title of every profile, once, in order; one OR query covers them.
+    titles, seen = [], set()
     for profile in profiles:
-        terms = [t for t in (_build_profile_terms(profile) or [profile.get("title", "")]) if t]
-        if not terms:
-            continue
-        k = min(LI_FREE_TERMS_PER_PROFILE, len(terms))
-        start = (cycle * k) % len(terms)
-        for term in [terms[(start + i) % len(terms)] for i in range(k)]:
-            if stats["requests"] >= budget or stats.get("blocked"):
-                break
-            pages = max(1, min(LI_FREE_PAGES, budget - stats["requests"]))
-            rows = await scrape_linkedin_guest(term, "United States", profile.get("id"), pages=pages,
-                                               work_type="remote", seconds=LI_FREE_WINDOW_SECONDS,
-                                               strict=stats)
-            inserted += len(rows)
-            await asyncio.sleep(LI_FREE_GAP)
+        for t in (_build_profile_terms(profile) or [profile.get("title", "")]):
+            t = (t or "").strip().replace('"', "")
+            if t and t.lower() not in seen:
+                seen.add(t.lower())
+                titles.append(t)
+    if not titles:
+        return {"inserted": 0, "blocked": None}
+    if len(titles) > LI_FREE_MAX_TITLES:
+        start = (cycle * LI_FREE_MAX_TITLES) % len(titles)
+        titles = [titles[(start + i) % len(titles)] for i in range(LI_FREE_MAX_TITLES)]
+    query = " OR ".join(f'"{t}"' for t in titles)
+    stats["titles"] = len(titles)
+    # Rows take the first profile; the rehome step moves each job to the profile
+    # it fits best, as the all-profile ATS sweep already does.
+    budget = max(1, LI_FREE_MAX_REQUESTS >> _LI_FREE["strikes"])
+    stats["budget"] = budget
+    pages = max(1, min(LI_FREE_PAGES, budget - (1 if budget >= 3 else 0)))
+    # Codex review: after a rest or a restart the gap since the last good pass
+    # can be hours; read back over the whole gap (plus 5 min overlap) so no new
+    # job slips between passes. First ever pass: the last hour.
+    started_wall = _time.time()
+    last_ok = float(_LI_FREE.get("last_ok_wall") or 0)
+    window = (int(min(LI_FREE_WINDOW_MAX, max(LI_FREE_WINDOW_SECONDS, started_wall - last_ok + 300)))
+              if last_ok else 3600)
+    stats["window_min"] = round(window / 60)
+    rows = await scrape_linkedin_guest(query, "United States", profiles[0].get("id"), pages=pages,
+                                       work_type="remote", seconds=window, strict=stats)
+    inserted += len(rows)
+    # A job-page check only when the search was a single request and the budget
+    # still has room: new jobs come first.
+    left = budget - stats["requests"]
+    if stats["requests"] <= 1 and left > 0 and not stats.get("blocked"):
+        await asyncio.sleep(LI_FREE_GAP)
+        try:
+            await _li_free_details(min(LI_FREE_DETAIL_MAX, left), stats)
+        except Exception as e:
+            logger.warning(f"[LinkedIn] detail step skipped: {e}")
     blocked = stats.pop("blocked", None)
+    retry_after = stats.pop("retry_after", 0)
     if blocked:
         rest = min(LI_FREE_REST_MAX, LI_FREE_REST_FIRST * (2 ** _LI_FREE["strikes"]))
+        rest = max(rest, min(float(retry_after), LI_FREE_REST_MAX))   # honour Retry-After (Codex)
         _LI_FREE["strikes"] += 1
         _LI_FREE["until"] = _time.monotonic() + rest
         stats["rest_min"] = round(rest / 60)
     elif stats["200"] and not stats["error"]:
         _LI_FREE["strikes"] = 0
+        _LI_FREE["last_ok_wall"] = started_wall
     logger.info(f"[LinkedIn] free pass {cycle} done: inserted={inserted} blocked={blocked} "
                 f"stats={dict(stats)}")
     _rest_store.save("linkedin", {"state": _LI_FREE})

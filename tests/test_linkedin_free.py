@@ -1,7 +1,12 @@
-"""Free LinkedIn (v2.64.0): no proxy, remote only, last hour, a small request
-budget, and the first sign of a block rests LinkedIn. Run through the real
-linkedin_free_pass -> scrape_linkedin_guest with a fake LinkedIn.
-Run: DATABASE_PATH=/tmp/sp/li.db PYTHONPATH=$PWD .venv/bin/python tests/test_linkedin_free.py"""
+"""Free LinkedIn (v2.64.0, reshaped v2.67.0 "new only"): no proxy, remote only,
+ONE OR-search for every profile title, newest first, last 15 minutes, stop at
+the first known card, a tiny budget, and the first sign of a block rests
+LinkedIn. Run through the real linkedin_free_pass -> scrape_linkedin_guest with
+a fake LinkedIn.
+Run: PYTHONPATH=$PWD .venv/bin/python tests/test_linkedin_free.py"""
+import os
+import tempfile
+os.environ["DATABASE_PATH"] = os.path.join(tempfile.mkdtemp(), "t.db")
 import asyncio
 from datetime import datetime, timezone
 from unittest.mock import patch
@@ -12,6 +17,7 @@ import scraper as s
 
 s.LI_FREE_GAP = 0
 NOW = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+TERMS = ["Data Analyst", "BI Analyst", "Analytics Analyst", "Reporting Analyst"]
 
 
 def card(i):
@@ -22,7 +28,7 @@ def card(i):
             '<time datetime="%s"></time></li>') % (i, i, 9000 + i, NOW)
 
 
-def run(handler, profiles):
+def run(handler, profiles, insert_ok=lambda job: True, terms=TERMS):
     calls = []
     real = httpx.AsyncClient
 
@@ -35,75 +41,110 @@ def run(handler, profiles):
 
     inserted = []
     async def fake_insert(job):
-        inserted.append(job)
-        return True
+        if insert_ok(job):
+            inserted.append(job)
+            return True
+        return False
+
+    async def no_details(n, stats):
+        return None
+
     with patch.object(s.httpx, "AsyncClient", client), patch.object(s, "insert_job", fake_insert), \
-         patch.object(s, "_build_profile_terms", lambda p: ["Data Analyst", "BI Analyst", "Analytics Analyst",
-                                                             "Reporting Analyst"]):
+         patch.object(s, "_li_free_details", no_details), \
+         patch.object(s, "_build_profile_terms", lambda p: terms):
         out = asyncio.run(s.linkedin_free_pass(profiles))
     return out, calls, inserted
 
 
 PROFILES = [{"id": 1, "title": "Data Analyst"}, {"id": 2, "title": "BI Analyst"}]
+page = lambda req, n: httpx.Response(200, text="".join(card(n * 10 + i) for i in range(10)))
 
-# 1. clean pass: rows inserted, only remote + last hour asked, budget respected
-s._LI_FREE.update(until=0.0, strikes=0, cycle=0)
-ok = lambda req, n: httpx.Response(200, text="".join(card(n * 10 + i) for i in range(10)))
-out, calls, ins = run(ok, PROFILES)
-assert out["blocked"] is None and out["inserted"] > 0, out
-assert len(calls) <= s.LI_FREE_MAX_REQUESTS, len(calls)
-assert all(c.url.params["f_WT"] == "2" and c.url.params["f_TPR"] == "r3600" for c in calls)
-assert all(j["source"] == "linkedin" and not j["is_direct_apply"] for j in ins)
+# 1. one OR query for every title (deduped across profiles), remote, last 15 min,
+#    newest first; an all-new page 1 earns page 2, never more.
+import time
+s._LI_FREE.update(until=0.0, strikes=0, cycle=0, last_ok_wall=time.time())
+out, calls, ins = run(page, PROFILES)
+assert out["blocked"] is None and out["inserted"] == 20, out
+assert len(calls) == 2 <= s.LI_FREE_MAX_REQUESTS, len(calls)
+p = calls[0].url.params
+assert p["keywords"] == '"Data Analyst" OR "BI Analyst" OR "Analytics Analyst" OR "Reporting Analyst"', p
+assert p["f_WT"] == "2" and p["f_TPR"] == "r900" and p["sortBy"] == "DD", p
+assert [c.url.params["start"] for c in calls] == ["0", "10"]
+assert all(j["source"] == "linkedin" and not j["is_direct_apply"] and j["search_profile_id"] == 1 for j in ins)
+print("OK: one OR search for all titles, remote + last 15 min + newest first, page 2 only when page 1 all new")
 
-# 2. a 429 stops the pass at once and rests LinkedIn 30 min
+# 2. Codex review: every card is read; a known card does NOT stop page 2 (order
+#    is not proven strict). Page 2 is skipped only when page 1 was short or had
+#    nothing new.
+known = {"https://www.linkedin.com/jobs/view/9015"}
+out, calls, ins = run(page, PROFILES, insert_ok=lambda j: j["source_url"] not in known)
+assert len(calls) == 2 and out["inserted"] == 19, (len(calls), out)
+out, calls, ins = run(page, PROFILES, insert_ok=lambda j: False)
+assert len(calls) == 1 and out["inserted"] == 0, (len(calls), out)
+out, calls, ins = run(lambda req, n: httpx.Response(200, text="".join(card(n * 10 + i) for i in range(7))),
+                      PROFILES)
+assert len(calls) == 1 and out["inserted"] == 7, (len(calls), out)
+print("OK: page 2 only after a full page that still had new jobs")
+
+# 2b. Codex review: after a rest the search reads back over the whole gap.
+for gap, want in ((2 * 3600, 2 * 3600 + 300), (5 * 86400, s.LI_FREE_WINDOW_MAX), (60, 900)):
+    s._LI_FREE.update(until=0.0, strikes=0, last_ok_wall=time.time() - gap)
+    out, calls, _ = run(lambda req, n: httpx.Response(200, text=""), PROFILES)
+    got = int(calls[0].url.params["f_TPR"][1:])
+    assert abs(got - want) <= 2, (gap, got, want)
+s._LI_FREE.pop("last_ok_wall", None)
 s._LI_FREE.update(until=0.0, strikes=0)
-out, calls, _ = run(lambda req, n: httpx.Response(200, text=card(n)) if n < 3 else httpx.Response(429), PROFILES)
-assert out["blocked"] == 429 and len(calls) == 3, (out, len(calls))
-assert out["rest_min"] == 30 and s._LI_FREE["strikes"] == 1
+out, calls, _ = run(lambda req, n: httpx.Response(200, text=""), PROFILES)
+assert calls[0].url.params["f_TPR"] == "r3600", "first ever pass: last hour"
+assert s._LI_FREE["last_ok_wall"] > time.time() - 5, "a clean pass records its start"
+print("OK: window covers the gap since the last good pass (15 min floor, 1 day cap)")
 
-# 3. resting: no request at all
-out, calls, _ = run(ok, PROFILES)
+# 3. a 429 rests LinkedIn 30 min; Retry-After longer than that is honoured.
+s._LI_FREE.update(until=0.0, strikes=0)
+out, calls, _ = run(lambda req, n: httpx.Response(429), PROFILES)
+assert out["blocked"] == 429 and len(calls) == 1 and out["rest_min"] == 30, out
+s._LI_FREE.update(until=0.0, strikes=0)
+out, calls, _ = run(lambda req, n: httpx.Response(429, headers={"retry-after": "7200"}), PROFILES)
+assert out["rest_min"] == 120, out
+
+# 4. resting: no request at all.
+out, calls, _ = run(page, PROFILES)
 assert calls == [] and out.get("resting_min", 0) > 0, out
 
-# 4. a redirect off the guest endpoint (login wall) counts as a block; rest doubles
-s._LI_FREE["until"] = 0.0
+# 5. a redirect off the guest endpoint (login wall) is a block; the rest doubles.
+s._LI_FREE.update(until=0.0, strikes=1)
 def authwall(req, n):
-    if "authwall" in str(req.url):
-        return httpx.Response(200, text="<html>sign in</html>")
     return httpx.Response(302, headers={"location": "https://www.linkedin.com/authwall?trk=x"})
 out, calls, _ = run(authwall, PROFILES)
-assert out["blocked"] == 302 and out["rest_min"] == 60, out
+assert out["blocked"] == 302 and out["rest_min"] == 60 and len(calls) == 1, out
 
-# 5. a clean pass clears the strikes
-s._LI_FREE["until"] = 0.0
-out, _, _ = run(ok, PROFILES)
-assert out["blocked"] is None and s._LI_FREE["strikes"] == 0
-print("OK: free LinkedIn pass: budget, remote + last hour, 429/authwall rest (30 -> 60 min), clean pass clears")
+# 6. a challenge page is a block.
+s._LI_FREE.update(until=0.0, strikes=0)
+out, calls, _ = run(lambda req, n: httpx.Response(
+    200, text='<html><form action="/checkpoint/challenge"></form></html>'), PROFILES)
+assert len(calls) == 1 and out["blocked"] == "challenge"
 
-def timeout_second(req, n):
-    if n == 2:
-        raise httpx.ReadTimeout("offline")
-    return ok(req, n)
+# 7. after a strike the budget is 1 request; a clean pass clears the strikes.
+s._LI_FREE.update(until=0.0, strikes=1)
+out, calls, _ = run(page, PROFILES)
+assert len(calls) == 1 == out["budget"] and s._LI_FREE["strikes"] == 0, (len(calls), out)
 
-s._LI_FREE.update(until=0, strikes=1)
-out, calls, _ = run(timeout_second, PROFILES)
-print('timeout attempts',len(calls),out)
-assert len(calls) == out["requests"] <= s.LI_FREE_MAX_REQUESTS
-assert s._LI_FREE["strikes"] == 1
-s._LI_FREE.update(until=0, strikes=0)
-out, calls, _ = run(authwall, PROFILES)
-assert len(calls) == 1
-s._LI_FREE["until"] = 0
-out, calls, _ = run(lambda req,n: httpx.Response(200,text='<html><form action="/checkpoint/challenge"></form></html>'), PROFILES)
-assert len(calls) == 1 and out["blocked"] and out["rest_min"] == 60
-print("OK: timeout accounting, redirect and challenge stop")
+# 8. a timeout never clears earlier strikes.
+s._LI_FREE.update(until=0.0, strikes=1)
+def timeout(req, n):
+    raise httpx.ReadTimeout("offline")
+out, calls, _ = run(timeout, PROFILES)
+assert len(calls) == out["requests"] == 1 and s._LI_FREE["strikes"] == 1, out
+print("OK: 429 / Retry-After / login redirect / challenge rest LinkedIn, budget 1 after a strike, timeout keeps strikes")
 
-# v2.64.1: after a refusal the next pass spends half the budget.
-s._LI_FREE.update(until=0, strikes=1)
-out, calls, _ = run(ok, PROFILES)
-assert len(calls) == s.LI_FREE_MAX_REQUESTS // 2 == out["budget"], (len(calls), out)
-assert s._LI_FREE["strikes"] == 0
-s._LI_FREE.update(until=0, strikes=5)
-out, calls, _ = run(ok, PROFILES)
-assert len(calls) == 2, len(calls)
-print("OK: budget halves per strike (floor 2), clean pass restores it")
+# 9. more titles than LI_FREE_MAX_TITLES rotate across passes; all get a turn.
+many = [f"Title {i}" for i in range(20)]
+asked = set()
+for _ in range(3):
+    s._LI_FREE.update(until=0.0, strikes=0)
+    out, calls, _ = run(lambda req, n: httpx.Response(200, text=""), PROFILES, terms=many)
+    q = calls[0].url.params["keywords"]
+    assert q.count(" OR ") == s.LI_FREE_MAX_TITLES - 1, q
+    asked |= {t.strip('"') for t in q.split(" OR ")}
+assert asked == set(many), sorted(set(many) - asked)
+print("OK: long title lists rotate, every title searched within a few passes")

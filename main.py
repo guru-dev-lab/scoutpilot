@@ -29,9 +29,10 @@ _AI_BAND_HIGH = 75
 # site and i dont like that.. its like easy apply".
 SIGNUP_WALL_SOURCES = ("himalayas", "himalayas_rss", "jobicy", "jobicy_rss")
 
-BUILD_VERSION = "2.66.2"
+BUILD_VERSION = "2.67.0"
 BUILD_DATE = "2026-12-17"
 RECENT_CHANGES = [
+    {"version": "2.67.0", "date": "2026-12-18", "status": "active", "change": "LinkedIn long-term plan, owner's rule: only NEW jobs matter (older ones are dropped anyway). One search for every profile title at once (\"A\" OR \"B\" ...), remote, US, newest first, every 10 minutes, about 6 requests an hour instead of a burst of per-title searches that LinkedIn refused after 2 to 7 requests. The search reads back over the time since the last good pass (15 minutes normally, the whole gap after a rest, at most a day), so nothing slips between passes. Page 2 only when page 1 was full and still had new jobs. A job page is checked (employer apply link or Easy Apply) only for jobs scoring 70+, one per pass, and only when the search took one request. A slow-down from LinkedIn rests it at least as long as LinkedIn asks. Codex reviewed the plan and shaped the paging and gap rules; redirects to unknown pages no longer hide a job."},
     {"version": "2.66.2", "date": "2026-12-18", "status": "active", "change": "Codex review of 2.66.1: LinkedIn job-page checks no longer follow redirects, so each job costs exactly one request inside the budget and spacing. A redirect to a login page counts as a refusal; an expired or moved-away job is hidden; a redirect to another job page is skipped for this pass. Live result before this release: the check read a job page correctly (Easy Apply, kept as a board row) and a search added 3 new jobs before LinkedIn asked us to slow down again (now resting 60 minutes)."},
     {"version": "2.66.1", "date": "2026-12-18", "status": "active", "change": "LinkedIn job-page check fixes. The first live pass stopped on a real job page (200, the job's own address) because public job pages carry a sign-in pop-up, and that tripped the login-wall check. A page holding the job description is now treated as a job page; login markers count only when the description is missing. Codex review of 2.66.0: every redirect hop counts against the request budget, the 6-second gap applies after gone or expired pages too, and the new tests always use their own temporary folder, never a real database."},
     {"version": "2.66.0", "date": "2026-12-18", "status": "active", "change": "(1) Rest timers now survive restarts: LinkedIn, each Workday company and the platform breaker are written next to the database. Measured: every deploy wiped them, so LinkedIn was asked again while still annoyed (a 429 after 3, then after 1 request) and Workday drew about 465 refusals on each first sweep. (2) LinkedIn apply check, agreed with Codex: each free pass first reads the job page of up to 2 of the best new LinkedIn rows (scored 50+, found in the last 3 hours). Employer-site apply becomes direct apply, Easy Apply stays a board row, and the description goes to scoring. Same request budget and same stop-on-first-refusal guard. (3) Codex review of 2.65.0: discovery no longer probes a platform while it rests, and the breaker needs as many refusals as boards, since one board can refuse twice. Also measured: Rippling blocks its other public endpoint too, and 8 of 10 Workday companies never contacted before refused our first request under every identity, so Workday refusals come from the server address, not our history."},
@@ -1282,7 +1283,10 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(_worker("JobSpy", 1800, _jobspy_body)) # LinkedIn/Indeed anti-bot: long interval
     # Three parallel LinkedIn workers, one per workplace type. Remote runs
     # most often because it is the filter the board is browsed with.
-    asyncio.create_task(_worker("LinkedIn-remote", 300, _make_linkedin_body("remote")))
+    # v2.67.0: every 10 min, start to start; each free pass reads the last 15 min
+    # (scraper.LI_FREE_WINDOW_SECONDS), so consecutive windows overlap.
+    asyncio.create_task(_worker("LinkedIn-remote", 600, _make_linkedin_body("remote"),
+                                start_to_start=True))
     asyncio.create_task(_worker("LinkedIn-hybrid", 600, _make_linkedin_body("hybrid")))
     asyncio.create_task(_worker("LinkedIn-onsite", 600, _make_linkedin_body("onsite")))
     # Backfill descriptions on rows that arrived without one (LinkedIn's guest
