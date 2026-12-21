@@ -73,26 +73,78 @@ class Refusing(FakeClient):
 
 host = "abbott.wd5.myworkdayjobs.com"
 a._WD_COOLDOWN.clear()
+# v2.69.0: a FIRST refusal stops this visit only (no rest); the 2nd in a row
+# rests 90 min, then doubles to the 6 h cap.
 c1 = Refusing([429])
 assert asyncio.run(a.fetch_workday(c1, company, 1, ["Data Analyst", "BI Analyst"])) == []
 assert len(c1.calls) == 1, f"a 429 stops the other searches: {len(c1.calls)} calls"
-assert c1.stats["wd_rested"] == 1
+assert c1.stats["wd_skipped_once"] == 1 and c1.stats["wd_rested"] == 0
 st = a._WD_COOLDOWN[host]
-assert st["strikes"] == 1 and st["until"] - time.monotonic() > a.WORKDAY_COOLDOWN_FIRST - 5
-c2 = Refusing([])
+assert st["strikes"] == 1 and not a._wd_resting(host), st
+c2 = Refusing([429])
 asyncio.run(a.fetch_workday(c2, company, 1, ["Data Analyst"]))
-assert c2.calls == [] and c2.stats["wd_resting"] == 1, "resting tenant gets no request"
-st["until"] = 0
-c3 = Refusing([429])
-asyncio.run(a.fetch_workday(c3, company, 1, ["Data Analyst"]))
+assert c2.stats["wd_rested"] == 1
+assert a._WD_COOLDOWN[host]["until"] - time.monotonic() > a.WORKDAY_COOLDOWN_FIRST - 5, "2nd refusal rests 90 min"
+c2b = Refusing([])
+asyncio.run(a.fetch_workday(c2b, company, 1, ["Data Analyst"]))
+assert c2b.calls == [] and c2b.stats["wd_resting"] == 1, "resting tenant gets no request"
+a._WD_COOLDOWN[host]["until"] = 0
+asyncio.run(a.fetch_workday(Refusing([429]), company, 1, ["Data Analyst"]))
 assert a._WD_COOLDOWN[host]["until"] - time.monotonic() > 2 * a.WORKDAY_COOLDOWN_FIRST - 5, "rest doubles"
 for _ in range(6):
     a._WD_COOLDOWN[host]["until"] = 0
     asyncio.run(a.fetch_workday(Refusing([429]), company, 1, ["Data Analyst"]))
 assert a._WD_COOLDOWN[host]["until"] - time.monotonic() <= a.WORKDAY_COOLDOWN_MAX + 1, "rest capped at 6 h"
+# a good first page followed by a refusal does NOT clear the strikes (Codex)
+a._WD_COOLDOWN[host]["until"] = 0
+k = a._WD_COOLDOWN[host]["strikes"]
+asyncio.run(a.fetch_workday(Refusing([200, 429]), company, 1, ["Data Analyst", "BI Analyst"]))
+assert a._WD_COOLDOWN[host]["strikes"] == k + 1, "half-good visit keeps the strikes"
 a._WD_COOLDOWN[host]["until"] = 0
 asyncio.run(a.fetch_workday(Refusing([]), company, 1, ["Data Analyst"]))
-assert host not in a._WD_COOLDOWN, "a 200 clears the strikes"
+assert host not in a._WD_COOLDOWN, "a clean visit clears the strikes"
+
+
+# v2.69.0: a Cloudflare challenge or a server-asked wait is honoured at once.
+class Hdr(FakeClient):
+    def __init__(self, headers):
+        super().__init__(); self.h = headers; self.stats = __import__("collections").Counter()
+    async def post(self, url, json):
+        self.calls.append(json)
+        r = FakeResp({}); r.status_code = 429; r.headers = self.h
+        return r
+a._WD_COOLDOWN.clear()
+ch = Hdr({"cf-mitigated": "challenge", "content-type": "text/html"})
+asyncio.run(a.fetch_workday(ch, company, 1, ["Data Analyst"]))
+assert a._wd_resting(host) and ch.stats["wd_challenge"] == 1, "challenge rests on the 1st refusal"
+a._WD_COOLDOWN.clear()
+asyncio.run(a.fetch_workday(Hdr({"retry-after": "36000"}), company, 1, ["Data Analyst"]))
+assert a._WD_COOLDOWN[host]["until"] - time.monotonic() > 35000, "a 10 h server wait is kept in full"
+from email.utils import format_datetime
+from datetime import datetime, timezone, timedelta
+a._WD_COOLDOWN.clear()
+when = format_datetime(datetime.now(timezone.utc) + timedelta(hours=3), usegmt=True)
+asyncio.run(a.fetch_workday(Hdr({"retry-after": when}), company, 1, ["Data Analyst"]))
+assert a._WD_COOLDOWN[host]["until"] - time.monotonic() > 3 * 3600 - 60, "Retry-After as a date"
+a._WD_COOLDOWN.clear()
+
+
+# v2.69.0: each profile's own title is searched (page 1) before any other title.
+a.set_primary_terms(["BI Analyst", "Data Analyst"])
+cp = FakeClient()
+asyncio.run(a.fetch_workday(cp, company, 1, ["BI Analyst", "Business Intelligence Analyst",
+                                              "BI Developer", "Analytics Analyst", "Data Analyst"]))
+first_two = [(c["searchText"], c["offset"]) for c in cp.calls[:2]]
+assert first_two == [("BI Analyst", 0), ("Data Analyst", 0)], first_two
+assert len({c["searchText"] for c in cp.calls}) <= a.WORKDAY_QUERIES
+# outside the expand window only the primaries' first pages are sent
+a._WD_SWEEP["expand_until"] = 0.0
+cq = FakeClient()
+asyncio.run(a.fetch_workday(cq, company, 1, ["BI Analyst", "Analytics Analyst", "Data Analyst"]))
+assert [(c["searchText"], c["offset"]) for c in cq.calls] == [("BI Analyst", 0), ("Data Analyst", 0)], cq.calls
+a._WD_SWEEP["expand_until"] = float("inf")
+a.set_primary_terms([])
+print("OK: primaries first; late in a sweep only their first pages")
 
 # spacing: requests to one tenant are WORKDAY_GAP_SECONDS apart
 a.WORKDAY_GAP_SECONDS = 0.05

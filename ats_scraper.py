@@ -96,11 +96,12 @@ class HostLimiter:
     new job waited for a later round: the 38-minute median. A steady rate plus
     a shared in-flight cap reads every board; a 429 pauses the whole host."""
 
-    def __init__(self, rate: float, max_inflight: int, host: str = ""):
+    def __init__(self, rate: float, max_inflight: int, host: str = "", burst: float | None = None):
         self.host = host
         self.base_rate = rate
         self.rate = rate
-        self.burst = max(1.0, rate)
+        self.burst_cap = burst
+        self.burst = self._burst_for(rate)
         self._last_change = -1e9
         self._last_slowdown = -1e9
         self.slowdowns = 0
@@ -111,6 +112,10 @@ class HostLimiter:
         self._lock: asyncio.Lock | None = None
         self._loop = None
         self.paused_until = 0.0
+
+    def _burst_for(self, rate: float) -> float:
+        b = max(1.0, rate)
+        return b if self.burst_cap is None else min(b, max(1.0, self.burst_cap))
 
     def _prims(self):
         # Created inside the running loop (tests run several loops in turn).
@@ -132,7 +137,7 @@ class HostLimiter:
                         if self.rate < self.base_rate and now - self._last_change >= RATE_STEP_SECONDS:
                             self._last_change = now
                             self.rate = min(self.base_rate, self.rate + RATE_STEP_UP)
-                            self.burst = max(1.0, self.rate)
+                            self.burst = self._burst_for(self.rate)
                             logger.info(f"[HostLimiter] {self.host} clean {RATE_STEP_SECONDS / 60:.0f} min: "
                                         f"up to {self.rate:g} req/s")
                         self.tokens = min(self.burst, self.tokens + (now - self.last) * self.rate)
@@ -170,7 +175,7 @@ class HostLimiter:
         self.slowdowns += 1
         self._last_change = now
         self.rate = round(max(self.base_rate / 4, self.rate * RATE_STEP_DOWN), 2)
-        self.burst = max(1.0, self.rate)
+        self.burst = self._burst_for(self.rate)
         self.tokens = min(self.tokens, self.burst)
         logger.warning(f"[HostLimiter] {self.host} 429: down to {self.rate:g} req/s")
 
@@ -191,10 +196,20 @@ _HOST_LIMITS = {
     # measured: Workable 1 per 2 s, Recruitee 1 per s.
     "apply.workable.com": (0.5, 1),
     "recruitee.com": (1.0, 2),
+    # v2.69.0 (agreed with Codex 21 Dec). Workday had NO shared pace: every
+    # tenant is its own host, so 16 tenants in parallel sent ~16 req/s from one
+    # IP. Measured 21 Dec 15:09 UTC: 438 requests in 28 s; after ~2.7 s the
+    # refusals hit 10-20 unrelated tenants within half a second, and Lowes,
+    # refused there, answered a single request 12 min later. Public reports date
+    # a Workday-wide 429 change to 16-17 Nov. One shared rate for every tenant:
+    # 2 starts/s, 2 in flight, burst 1; a 429 pauses all of Workday.
+    "myworkdayjobs.com": (2.0, 2, 1.0),
 }
-# Hosts that share one limiter: every Recruitee board has its own subdomain,
-# but the throttle sits in front of them all.
-_HOST_LIMIT_SUFFIX = {".recruitee.com": "recruitee.com"}
+# Hosts that share one limiter: every Recruitee board (and every Workday
+# tenant) has its own subdomain, but the throttle sits in front of them all.
+_HOST_LIMIT_SUFFIX = {".recruitee.com": "recruitee.com",
+                      ".myworkdayjobs.com": "myworkdayjobs.com"}
+WORKDAY_LIMIT_HOST = "myworkdayjobs.com"
 RATE_STEP_DOWN = 0.75
 RATE_STEP_UP = 1.0
 RATE_STEP_SECONDS = 600.0
@@ -223,7 +238,8 @@ def _limiter_for(url):
         return None
     lim = _HOST_LIMITERS.get(host)
     if lim is None:
-        lim = _HOST_LIMITERS[host] = HostLimiter(*spec, host=host)
+        lim = _HOST_LIMITERS[host] = HostLimiter(spec[0], spec[1], host=host,
+                                                 burst=(spec[2] if len(spec) > 2 else None))
     return lim
 
 
@@ -301,7 +317,9 @@ class BoardClient(httpx.AsyncClient):
             except ValueError:
                 asked = 0.0
             company = _CURRENT_COMPANY.get()
-            if company is not None and asked <= RATE_LIMIT_PAUSE_MAX:
+            # v2.69.0 (Codex): never replay a refused Workday tenant in the same
+            # sweep; it is rechecked on its next visit instead.
+            if company is not None and asked <= RATE_LIMIT_PAUSE_MAX and lim.host != WORKDAY_LIMIT_HOST:
                 self.rate_limited.append(company)
         if resp.status_code == 304 and st is not None:
             self.unchanged += 1
@@ -371,16 +389,62 @@ def _wd_resting(host: str) -> bool:
     return bool(st) and time.monotonic() < st["until"]
 
 
-def _wd_refused(host: str, retry_after: float = 0.0) -> float:
+WORKDAY_RETRY_AFTER_MAX = 7 * 86400.0
+# v2.69.0: deeper pages and extra titles only in the first part of a sweep, so
+# the two primary titles of every tenant are always read before the next slot.
+WORKDAY_EXPAND_SECONDS = 360.0
+_WD_SWEEP = {"expand_until": float("inf")}
+_PRIMARY_TERMS: list = []
+
+
+def set_primary_terms(terms) -> None:
+    """The profiles' own titles (Data Analyst, BI Analyst...). Workday searches
+    each of them on every visit before any expansion title (v2.69.0: the first
+    4 flattened terms were all one profile's, so 'Data Analyst' was never sent)."""
+    seen, out = set(), []
+    for t in terms or []:
+        t = (t or "").strip()
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            out.append(t)
+    _PRIMARY_TERMS[:] = out
+
+
+def _wd_retry_after(resp) -> float:
+    """Retry-After as seconds (a number or an HTTP date); 0 if absent."""
+    raw = ((getattr(resp, "headers", None) or {}).get("retry-after") or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        return max(0.0, parsedate_to_datetime(raw).timestamp() - time.time())
+    except Exception:
+        return 0.0
+
+
+def _wd_refused(host: str, retry_after: float = 0.0, challenge: bool = False) -> float:
+    """v2.69.0 (agreed with Codex): a FIRST refusal only ends this visit; the
+    tenant is rechecked on its next hourly visit, because the refusal was most
+    likely the shared pace, not this tenant. A second refusal in a row rests it
+    90 min, doubling to 6 h. A Cloudflare challenge or a server-asked wait is
+    always honoured (the wait in full, up to 7 days)."""
     st = _WD_COOLDOWN.setdefault(host, {"until": 0.0, "strikes": 0})
-    rest = min(WORKDAY_COOLDOWN_MAX, WORKDAY_COOLDOWN_FIRST * (2 ** st["strikes"]))
-    rest = max(rest, min(retry_after, WORKDAY_COOLDOWN_MAX))
     st["strikes"] += 1
-    st["until"] = time.monotonic() + rest
+    rest = 0.0
+    if st["strikes"] >= 2 or challenge:
+        rest = min(WORKDAY_COOLDOWN_MAX, WORKDAY_COOLDOWN_FIRST * (2 ** max(0, st["strikes"] - 2)))
+    rest = max(rest, min(retry_after, WORKDAY_RETRY_AFTER_MAX))
+    st["until"] = time.monotonic() + rest if rest > 0 else 0.0
     return rest
 
 
 def _wd_answered(host: str):
+    """Called once a visit has finished with no refusal: clears the strikes.
+    A good first page followed by a refusal does not count (Codex, 21 Dec)."""
     _WD_COOLDOWN.pop(host, None)
 
 # Per-platform overrides. Workable/Recruitee/Breezy sit behind Cloudflare and
@@ -395,8 +459,9 @@ _PLATFORM_CONCURRENCY = {
     # hammering one site; keep them modest. iCIMS and Jobvite are rendered HTML.
     "ukg": 6, "oracle": 6, "adp": 6, "rippling": 8, "bamboohr": 6,
     "jobvite": 4, "icims": 4, "jazzhr": 4,
-    # v2.62.0: Workday requests are spaced 1s per tenant inside the slot, so
-    # 16 tenants at once is still ~8 req/s overall (today's rate was ~10/s).
+    # v2.62.0: Workday requests are spaced 1s per tenant inside the slot.
+    # v2.69.0: the real cap is now the shared myworkdayjobs.com limiter
+    # (2 req/s, 2 in flight); 16 tenants just queue behind it.
     "workday": 16,
 }
 
@@ -644,8 +709,20 @@ def get_rotation_slice(companies: list[dict], cycle_number: int, platform: str) 
     # v2.62.0: by the clock, not the cycle count. The count restarts at 0 on
     # every deploy, so a night of deploys kept sweeping the same first quarter
     # of Workday (and kept renewing its blocks) while the rest went unread.
-    bucket_idx = int(time.time() // ROTATION_SLOT_SECONDS) % buckets
+    slot = int(time.time() // ROTATION_SLOT_SECONDS)
+    # v2.69.0 (Codex): a paced Workday sweep can overrun its 15-min slot; the
+    # next run then takes the bucket that was due, never silently skipping one.
+    last = _LAST_SLOT.get(platform)
+    if last is not None and slot > last + 1:
+        logger.warning(f"[{platform}] slot overrun: sweeping bucket {(last + 1) % buckets} "
+                       f"(clock says {slot % buckets}), none skipped")
+        slot = last + 1
+    _LAST_SLOT[platform] = slot
+    bucket_idx = slot % buckets
     return [c for i, c in enumerate(platform_companies) if i % buckets == bucket_idx]
+
+
+_LAST_SLOT: dict = {}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1058,7 +1135,13 @@ async def fetch_workday(
     # profile's own titles; Workday ranks results by relevance ("data analyst"
     # at Abbott leads with Senior Data Analytics Analyst), so each query is
     # paged until a page stops yielding title matches.
-    queries = [t for t in (search_terms or []) if t.strip()][:WORKDAY_QUERIES] or [""]
+    # v2.69.0: the profiles' own titles first (page 1 each), then deeper pages
+    # and the other titles only while the sweep is inside its expand window.
+    all_q = [t for t in (search_terms or []) if t.strip()]
+    primaries = [t for t in _PRIMARY_TERMS if t.strip()] or all_q[:1] or [""]
+    prim_low = {t.lower() for t in primaries}
+    extras = [t for t in all_q if t.lower() not in prim_low][:max(0, WORKDAY_QUERIES - len(primaries))]
+    match_terms = list(dict.fromkeys(list(search_terms or []) + primaries))
     postings_raw: list[dict] = []
     seen_paths: set = set()
     wd_host = httpx.URL(list_url).host
@@ -1067,50 +1150,75 @@ async def fetch_workday(
         if stats is not None:
             stats["wd_resting"] += 1
         return []
-    sent = 0
-    refused = False
+    state = {"sent": 0, "refused": False, "ok": 0}
+
+    async def _page(q: str, offset: int):
+        """One list page. (rows, title hits), or None when the query stops."""
+        if state["sent"]:
+            await asyncio.sleep(WORKDAY_GAP_SECONDS)
+        state["sent"] += 1
+        resp = await client.post(
+            list_url,
+            json={"appliedFacets": {}, "limit": 20, "offset": offset, "searchText": q},
+        )
+        if resp.status_code == 429:
+            hdrs = getattr(resp, "headers", None) or {}
+            cf = (hdrs.get("cf-mitigated") or "").strip().lower()
+            ra = _wd_retry_after(resp)
+            rest = _wd_refused(wd_host, ra, challenge=(cf == "challenge"))
+            if stats is not None:
+                stats["wd_rested" if rest > 0 else "wd_skipped_once"] += 1
+                if cf == "challenge":
+                    stats["wd_challenge"] += 1
+            logger.warning(
+                f"[Workday:{slug}] HTTP 429 q={q!r} offset={offset} n={state['sent']} "
+                f"cf={cf or '-'} ct={(hdrs.get('content-type') or '-').split(';')[0]} "
+                f"ra={(hdrs.get('retry-after') or '-')}: "
+                + (f"resting {rest / 60:.0f} min" if rest > 0 else "first refusal, recheck next visit"))
+            state["refused"] = True
+            return None
+        if resp.status_code != 200:
+            if offset == 0:
+                logger.warning(f"[Workday:{slug}] HTTP {resp.status_code} q={q!r}")
+            return None
+        state["ok"] += 1
+        batch = resp.json().get("jobPostings", []) or []
+        hits = 0
+        for p in batch:
+            path = p.get("externalPath") or ""
+            if path and path not in seen_paths:
+                seen_paths.add(path)
+                postings_raw.append(p)
+            if _title_matches_profile(p.get("title") or "", match_terms):
+                hits += 1
+        return len(batch), hits
+
     try:
-        for q in queries:
-            for offset in range(0, WORKDAY_PAGES_PER_QUERY * 20, 20):
-                if sent:
-                    await asyncio.sleep(WORKDAY_GAP_SECONDS)
-                sent += 1
-                resp = await client.post(
-                    list_url,
-                    json={"appliedFacets": {}, "limit": 20, "offset": offset,
-                          "searchText": q},
-                )
-                if resp.status_code == 429:
-                    try:
-                        ra = float((resp.headers.get("retry-after") or "0").strip())
-                    except (ValueError, AttributeError):
-                        ra = 0.0
-                    rest = _wd_refused(wd_host, ra)
-                    if stats is not None:
-                        stats["wd_rested"] += 1
-                    logger.warning(f"[Workday:{slug}] HTTP 429 q={q!r}: resting {rest / 60:.0f} min")
-                    refused = True
-                    break
-                if resp.status_code != 200:
-                    if offset == 0:
-                        logger.warning(f"[Workday:{slug}] HTTP {resp.status_code} q={q!r}")
-                    break
-                _wd_answered(wd_host)
-                batch = resp.json().get("jobPostings", []) or []
-                hits = 0
-                for p in batch:
-                    path = p.get("externalPath") or ""
-                    if path and path not in seen_paths:
-                        seen_paths.add(path)
-                        postings_raw.append(p)
-                    if _title_matches_profile(p.get("title") or "", search_terms):
-                        hits += 1
-                # Relevance-ranked: a page with no matching title means the
-                # rest of this query's results are other professions.
-                if len(batch) < 20 or hits == 0:
-                    break
-            if refused:
+        deep = []
+        for q in primaries:
+            r = await _page(q, 0)
+            if state["refused"]:
                 break
+            # Relevance-ranked: a full page with matching titles may go on.
+            if r and r[0] >= 20 and r[1] > 0:
+                deep.append(q)
+        if not state["refused"]:
+            for q in deep + extras:
+                start = 20 if q in deep else 0
+                for offset in range(start, WORKDAY_PAGES_PER_QUERY * 20, 20):
+                    if time.monotonic() >= _WD_SWEEP["expand_until"]:
+                        if stats is not None:
+                            stats["wd_expand_late"] += 1
+                        break
+                    r = await _page(q, offset)
+                    # A page with no matching title means the rest of this
+                    # query's results are other professions.
+                    if r is None or r[0] < 20 or r[1] == 0:
+                        break
+                if state["refused"] or time.monotonic() >= _WD_SWEEP["expand_until"]:
+                    break
+        if state["ok"] and not state["refused"]:
+            _wd_answered(wd_host)
     except Exception as e:
         logger.warning(f"[Workday:{slug}] fetch error: {e}")
         if not postings_raw:
@@ -1754,6 +1862,8 @@ async def _fetch_platform(
         # platform logged cycle#1 at 10:29 and none reached cycle#2 by 10:49).
         _t0 = time.monotonic()
         _prog = {"started": 0, "done": 0, "rows": 0}
+        if platform == "workday":
+            _WD_SWEEP["expand_until"] = _t0 + WORKDAY_EXPAND_SECONDS
 
         async def _one(company):
             async with sem:

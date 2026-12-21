@@ -2974,6 +2974,8 @@ async def scrape_ats_all_profiles(profiles: list, cycle_number: int,
                 if t.lower() not in seen:
                     seen.add(t.lower())
                     terms.append(t)
+        # v2.69.0: each profile's own title is searched first on Workday.
+        ats_scraper.set_primary_terms([p.get("title") or "" for p in profiles])
         ats_results = await ats_scraper.scrape_all_ats(
             profile_id=profiles[0]["id"], search_terms=terms,
             cycle_number=cycle_number, platforms=platforms,

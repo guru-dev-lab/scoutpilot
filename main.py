@@ -29,9 +29,10 @@ _AI_BAND_HIGH = 75
 # site and i dont like that.. its like easy apply".
 SIGNUP_WALL_SOURCES = ("himalayas", "himalayas_rss", "jobicy", "jobicy_rss")
 
-BUILD_VERSION = "2.68.0"
+BUILD_VERSION = "2.69.0"
 BUILD_DATE = "2026-12-21"
 RECENT_CHANGES = [
+    {"version": "2.69.0", "date": "2026-12-21", "status": "active", "change": "Workday fix, agreed with Codex. Measured live: our sweep asked Workday about 16 times a second across all its companies; after about 3 seconds Workday refused 10 to 20 unrelated companies within half a second, and each was benched for up to 6 hours, so most of the 2,200 companies sat idle. Lowe's, refused in that burst, answered a single request 12 minutes later, so our server is not banned. Other job tools report the same Workday change from 16-17 November. Now all of Workday shares one polite pace (2 requests a second, slowing down by itself when refused); a first refusal only skips that visit, a second one in a row benches the company (90 minutes doubling to 6 hours), and any wait Workday asks for is honoured in full. Every visit searches each profile's own title first (Data Analyst was never searched on Workday before: the first 4 titles were all from one profile), deeper pages only while there is time, and a slow sweep never skips a group of companies. Refusal logs now record the page, the request count and whether it was a Cloudflare challenge. Workday company discovery is paused during the trial. Existing benches expire on their own."},
     {"version": "2.68.0", "date": "2026-12-21", "status": "active", "change": "Codex review of the weekend. Workable and Recruitee had no speed limit, only a cap on parallel requests, so once refused the sweep raced through the rest of the list in seconds: 73 Workable boards (always the same ones, late in the alphabet) and 71 Recruitee boards refused this morning. Now Workable is read at one board every 2 seconds and all Recruitee boards share one pace of one a second, both slowing down by themselves when refused; a refused Workable board no longer fires a second request; and each sweep starts at a different point in the list so no company is always last. LinkedIn: the posting minute is read from the card (12 minutes ago) where LinkedIn shows it, so we can finally measure how fast we catch LinkedIn jobs; the look-back is capped at twice the current pace instead of growing to 11 hours; and a full page is only called full of new jobs when its last page really had new ones."},
     {"version": "2.67.3", "date": "2026-12-21", "status": "active", "change": "Test route only: the read-only http-probe may now reach Eightfold careers sites (eightfold.ai, jobs.nvidia.com), so we can check from Railway whether HP and NVIDIA, which also post on Workday, answer our server there. No scraping change."},
     {"version": "2.67.2", "date": "2026-12-18", "status": "active", "change": "LinkedIn learns its own pace. Measured live: a pass at 18:28 UTC answered (8 new jobs), the next one 10 minutes later was refused on its first request, so 10 minutes is not safe from our server every time. The gap between passes now starts at 10 minutes, doubles after each refusal (20, 40, at most 60), and shrinks by a quarter after 3 clean passes in a row, settling at the fastest pace LinkedIn accepts. Codex review of 2.67.1: a group of titles never searched reads back a full hour, never just to another group's last search; and when the pages are full the titles keep their old start point so the next pass reads the same gap again. Codex also added a per-source remote freshness breakdown (found within 15 minutes, over 2 hours)."},
@@ -1314,7 +1315,12 @@ async def lifespan(app: FastAPI):
     score_wait = asyncio.sleep if settings.anthropic_api_key else wait_for_scoring
     asyncio.create_task(_worker("Scoring", 60, _scoring_body, wait=score_wait))# classify + hide, keeps up with inflow
     asyncio.create_task(_worker("Discovery", 900, _discovery_body)) # AI finds new companies, forever
-    asyncio.create_task(_worker("Discovery-Workday", 5400, _workday_discovery_body)) # gentle, every 90min
+    # v2.69.0 (agreed with Codex 21 Dec): during the shared-pace trial the only
+    # Workday traffic is the paced sweep. Discovery and Seed send raw requests
+    # outside the shared limiter, so they stay off; the roster is 2,200+ already.
+    WORKDAY_TRIAL_QUIET = True
+    if not WORKDAY_TRIAL_QUIET:
+        asyncio.create_task(_worker("Discovery-Workday", 5400, _workday_discovery_body)) # gentle, every 90min
 
     async def _workday_seed_body():
         """Walk sources/workday_seed_tenants.txt: big US employers likely on
@@ -1354,7 +1360,8 @@ async def lifespan(app: FastAPI):
         logger.info(f"[Workday-Seed] tried {len(batch)}, added {len(added)} "
                     f"({len(todo) - len(batch)} left): {', '.join(added)}")
 
-    asyncio.create_task(_worker("Workday-Seed", 3600, _workday_seed_body))
+    if not WORKDAY_TRIAL_QUIET:
+        asyncio.create_task(_worker("Workday-Seed", 3600, _workday_seed_body))
     asyncio.create_task(_worker("Discovery-Harvest", 600, _ats_harvest_body))  # URL-harvest: free, high-yield roster growth
 
     # Re-validate everything currently VISIBLE against the current scorer, once
