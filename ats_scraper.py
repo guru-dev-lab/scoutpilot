@@ -183,7 +183,18 @@ _HOST_LIMITS = {
     "boards-api.greenhouse.io": (8.0, 6),
     "api.lever.co": (6.0, 6),
     "api.ashbyhq.com": (10.0, 6),
+    # v2.68.0 (Codex review 21 Dec). Neither had any rate limit, only a
+    # concurrency cap, and a refusal comes back in milliseconds, so once
+    # throttled the sweep raced through the rest of the list: 21 Dec Workable
+    # refused 73 boards (p..z) in under 2 s, Recruitee 71 in 20 s. A steady
+    # rate, self-tuning down on a 429 like Greenhouse. Starting points, to be
+    # measured: Workable 1 per 2 s, Recruitee 1 per s.
+    "apply.workable.com": (0.5, 1),
+    "recruitee.com": (1.0, 2),
 }
+# Hosts that share one limiter: every Recruitee board has its own subdomain,
+# but the throttle sits in front of them all.
+_HOST_LIMIT_SUFFIX = {".recruitee.com": "recruitee.com"}
 RATE_STEP_DOWN = 0.75
 RATE_STEP_UP = 1.0
 RATE_STEP_SECONDS = 600.0
@@ -203,6 +214,10 @@ _CURRENT_COMPANY: _contextvars.ContextVar = _contextvars.ContextVar("ats_company
 
 def _limiter_for(url):
     host = httpx.URL(str(url)).host
+    for suffix, key in _HOST_LIMIT_SUFFIX.items():
+        if host.endswith(suffix):
+            host = key
+            break
     spec = _HOST_LIMITS.get(host)
     if spec is None:
         return None
@@ -607,6 +622,9 @@ def save_companies(companies: list[dict]) -> bool:
         return False
 
 
+_ROTATE_START = ("workable", "recruitee", "breezy")
+
+
 def get_rotation_slice(companies: list[dict], cycle_number: int, platform: str) -> list[dict]:
     """Companies for this platform to fetch this run. buckets=1 (the fast public
     APIs) => the whole list every run, no rotation. buckets>1 (Workday) => spread
@@ -616,6 +634,12 @@ def get_rotation_slice(companies: list[dict], cycle_number: int, platform: str) 
         return []
     buckets = _PLATFORM_BUCKETS.get(platform, ROTATION_BUCKETS)
     if buckets <= 1:
+        if platform in _ROTATE_START and len(platform_companies) > 1:
+            # v2.68.0: a throttled host refuses the END of the list every sweep,
+            # so the same companies were never read. Start somewhere new each
+            # 10 minutes so no board is always last.
+            k = (int(time.time() // 600) * 7919) % len(platform_companies)
+            platform_companies = platform_companies[k:] + platform_companies[:k]
         return platform_companies
     # v2.62.0: by the clock, not the cycle count. The count restarts at 0 on
     # every deploy, so a night of deploys kept sweeping the same first quarter
@@ -1359,6 +1383,11 @@ async def fetch_workable(
         if w.status_code == 200:
             return await _workable_widget_rows(w.json(), slug, company_name,
                                                profile_id, search_terms)
+        if w.status_code == 429:
+            # Codex 21 Dec: a refused widget call must not fire a second request
+            # at the same throttled host. The limiter pauses; the board is
+            # retried at the end of the pass or on the next sweep.
+            return []
         logger.info(f"[Workable:{slug}] widget HTTP {w.status_code}, trying v3")
     except Exception as e:
         logger.info(f"[Workable:{slug}] widget error {e}, trying v3")
@@ -1941,7 +1970,14 @@ async def _enrich_workable_row(client: httpx.AsyncClient, url: str) -> str:
     if not slug or not shortcode:
         return ""
     api = f"https://apply.workable.com/api/v1/accounts/{slug}/jobs/{shortcode}"
-    resp = await client.get(api)
+    lim = _limiter_for(api)          # descriptions share the sweep's Workable budget
+    if lim is not None:
+        await lim.acquire()
+    try:
+        resp = await client.get(api)
+    finally:
+        if lim is not None:
+            lim.release()
     if resp.status_code != 200:
         raise RuntimeError(f"HTTP {resp.status_code}")
     data = resp.json()

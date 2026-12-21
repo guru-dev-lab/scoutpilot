@@ -281,3 +281,42 @@ run(lambda req, n: httpx.Response(429), PROFILES)
 assert s._LI_FREE["gap"] == 3600.0                   # capped at 60 min
 s.LI_FREE_PACE_MIN = s.LI_FREE_PACE_MAX = 0
 print("OK: learned pace slows on refusal, waits, and speeds up after 3 clean passes")
+
+# 17. v2.68.0 (Codex 21 Dec): "12 minutes ago" on a card gives the minute;
+#     "3 hours ago" is too coarse and keeps the date.
+def timed_card(i, text):
+    return card(i).replace('<time datetime="%s"></time>' % NOW,
+                           '<time datetime="%s">\n   %s\n  </time>' % (NOW, text))
+for k in ("gap", "last_try_wall", "clean"):
+    s._LI_FREE.pop(k, None)
+s._LI_FREE.update(until=0.0, strikes=0)
+out, calls, ins = run(lambda req, n: httpx.Response(200, text=timed_card(701, "12 minutes ago")
+                      + timed_card(702, "3 hours ago")), PROFILES)
+got = {j["source_url"].rstrip("/").rsplit("/", 1)[-1]: j["posted_at"] for j in ins}
+age = (datetime.now(timezone.utc) - datetime.fromisoformat(got["9701"])).total_seconds()
+assert 11 * 60 <= age <= 13 * 60, (got, age)
+assert got["9702"].endswith("T00:00:00+00:00"), got
+assert out["minute_times"] == 1, out
+print("OK: minute-level card text sets the posting minute; hour text does not")
+
+# 18. v2.68.0: the window is capped at twice the learned gap (+5 min), never
+#     below an hour; saturation is judged on the last page only.
+s.LI_FREE_PACE_MIN, s.LI_FREE_PACE_MAX = 600.0, 3600.0
+for k in ("title_ok",):
+    s._LI_FREE.pop(k, None)
+s._LI_FREE.update(until=0.0, strikes=0, gap=2700.0, clean=0, last_try_wall=0,
+                  last_ok_wall=time.time() - 11 * 3600)
+out, calls, _ = run(lambda req, n: httpx.Response(200, text=""), PROFILES)
+assert calls[0].url.params["f_TPR"] == "r5700", calls[0].url.params["f_TPR"]
+s._LI_FREE.update(until=0.0, strikes=0, gap=600.0, clean=0, last_try_wall=0,
+                  last_ok_wall=time.time() - 11 * 3600, title_ok={})
+out, calls, _ = run(lambda req, n: httpx.Response(200, text=""), PROFILES)
+assert calls[0].url.params["f_TPR"] == "r3600", calls[0].url.params["f_TPR"]
+# page 1 full of new, page 2 full of KNOWN jobs: not saturated
+s._LI_FREE.update(until=0.0, strikes=0, gap=600.0, clean=0, last_try_wall=0, title_ok={})
+known = {str(9000 + 800 + i) for i in range(10)}
+out, calls, _ = run(lambda req, n: httpx.Response(200, text="".join(card(800 + (n - 1) * 0 + i + (0 if n == 2 else 100)) for i in range(10))),
+                    PROFILES, insert_ok=lambda job: job["source_url"].rsplit("/", 1)[-1] not in known)
+assert len(calls) == 2 and not out.get("saturated"), (len(calls), out)
+s.LI_FREE_PACE_MIN = s.LI_FREE_PACE_MAX = 0
+print("OK: window capped at 2x the learned gap; saturation judged on the last page")

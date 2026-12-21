@@ -1078,7 +1078,13 @@ _LI_FIELDS = {
     "location": re.compile(r'job-search-card__location[^"]*"[^>]*>(.*?)<', re.S),
     "url": re.compile(r'href="(https://www\.linkedin\.com/jobs/view/[^"?]+)'),
     "posted": re.compile(r'datetime="([^"]+)"'),
+    # v2.68.0 (Codex 21 Dec): the card's visible text ("12 minutes ago") carries
+    # the minute the datetime attribute (a date) drops.
+    "posted_text": re.compile(r'<time[^>]*>\s*([^<]+?)\s*</time>', re.S),
 }
+# Only minute-level text is precise; "3 hours ago" is up to 59 min off, so it
+# is not used as a posting time (it would flatter the freshness measure).
+_LI_REL_MINUTES = re.compile(r"^(\d+)\s*(?:minute|min)s?\s+ago$", re.I)
 
 
 def _li_text(pat: re.Pattern, card: str) -> str:
@@ -1220,6 +1226,11 @@ async def scrape_linkedin_guest(
 
                         pm = _LI_FIELDS["posted"].search(card)
                         posted_at = _normalize_posted_at(pm.group(1) if pm else "")
+                        tm = _LI_FIELDS["posted_text"].search(card)
+                        if tm and _LI_REL_MINUTES.match(tm.group(1).strip()):
+                            posted_at = _normalize_posted_at(tm.group(1).strip())
+                            if strict is not None:
+                                strict["minute_times"] += 1
 
                         # When we asked LinkedIn for a specific workplace type,
                         # believe it — that is authoritative and the card text is
@@ -1298,6 +1309,9 @@ async def scrape_linkedin_guest(
                             page_new += 1
                     except Exception as e:
                         logger.debug(f"[LinkedInGuest] insert skip: {e}")
+                if strict is not None:
+                    strict["last_page_new"] = page_new
+                    strict["last_page_cards"] = len(cards)
                 empty_streak = empty_streak + 1 if page_new == 0 else 0
                 if empty_streak >= 2:
                     break
@@ -1544,6 +1558,12 @@ async def linkedin_free_pass(profiles: list) -> dict:
     last_ok = min(float(title_ok.get(t.lower()) or initial) for t in titles)
     window = int(round(min(LI_FREE_WINDOW_MAX,
                            max(LI_FREE_WINDOW_SECONDS, started_wall - last_ok + 300))))
+    # v2.68.0 (Codex 21 Dec): newest first, 10-20 cards a pass - a window far
+    # past the pace only re-lists the same cards. Weekend: it grew to 665 min.
+    # Cap at twice the learned gap (+5 min), never below the first-pass hour;
+    # the gap doubles after refusals, so recovery still reaches back further.
+    if gap > 0:                       # no learned pace (pacing off) = no cap
+        window = min(window, int(max(3600, 2 * gap + 300)))
     stats["window_min"] = round(window / 60)
     rows = await scrape_linkedin_guest(query, "United States", profiles[0].get("id"), pages=pages,
                                        work_type="remote", seconds=window, strict=stats)
@@ -1551,8 +1571,10 @@ async def linkedin_free_pass(profiles: list) -> dict:
     search_requests = stats["requests"]
     # Every page we were allowed was full and still bringing new jobs: there may
     # be more in the window than the budget reads. Say so, never hide it.
-    if (rows and not stats.get("blocked") and search_requests == pages
-            and stats["cards"] >= 10 * pages):
+    # Judged on the LAST page (Codex 21 Dec): a full final page that still had
+    # new jobs, not new jobs anywhere plus a card total.
+    if (not stats.get("blocked") and search_requests == pages
+            and stats.get("last_page_cards", 0) >= 10 and stats.get("last_page_new", 0) > 0):
         stats["saturated"] = 1
         logger.warning(f"[LinkedIn] window of {stats['window_min']} min filled all {pages} "
                        f"page(s) - some new jobs may be beyond the budget")
