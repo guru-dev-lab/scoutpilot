@@ -308,7 +308,15 @@ class BoardClient(httpx.AsyncClient):
             if lim is not None:
                 lim.release()
         self._observe_response(resp)
-        if resp.status_code == 429 and lim is not None:
+        challenge = (resp.headers.get("cf-mitigated") or "").strip().lower() == "challenge"
+        if resp.status_code == 429 and lim is not None and challenge:
+            # v2.69.1: a Cloudflare challenge is about that one site, not our
+            # pace. Measured 21 Dec 21:27-21:41 UTC: all 41 Workday refusals were
+            # cf-mitigated: challenge, and pausing ALL of Workday 15 s for each
+            # stretched the sweep to 819 s for 312 requests. The caller rests
+            # that host; the shared pace and the other hosts carry on.
+            self.stats["429_challenge"] += 1
+        elif resp.status_code == 429 and lim is not None:
             # Only limited hosts are retried, and never when the host asks for a
             # longer wait than we will pause for (Workable once sent 86,287s).
             lim.on_rate_limited(_retry_after_seconds(resp))

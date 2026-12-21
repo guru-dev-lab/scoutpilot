@@ -86,3 +86,16 @@ b0 = (T // a.ROTATION_SLOT_SECONDS) % 4
 assert order[1] == tuple(f"t{i}" for i in range(8) if i % 4 == (b0 + 1) % 4), order
 a._LAST_SLOT.clear()
 print("OK: a slow Workday sweep never skips a group of companies")
+
+# 7. v2.69.1: a Cloudflare challenge rests only that site; it does NOT pause or
+# slow the shared Workday pace (21 Dec: 41 challenges x 15 s stalled a sweep).
+def wdch(req):
+    return httpx.Response(429, headers={"cf-mitigated": "challenge", "content-type": "text/html"})
+async def go7():
+    async with a.BoardClient(transport=httpx.MockTransport(wdch)) as c:
+        await c.post("https://sandvik.wd3.myworkdayjobs.com/wday/cxs/sandvik/X/jobs", json={})
+        return c.stats
+wa.paused_until, wa.rate = 0.0, 2.0
+st7 = asyncio.run(go7())
+assert st7["429_challenge"] == 1 and wa.paused_until == 0.0 and wa.rate == 2.0, (st7, wa.paused_until, wa.rate)
+print("OK: a challenge does not pause the shared Workday pace")
