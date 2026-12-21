@@ -164,3 +164,22 @@ for k in range(4):
 assert len(seen) == 8, seen
 assert len(a.get_rotation_slice(cos, 0, "greenhouse")) == 0
 print("OK: Workday 429 stops + rests the tenant (90 min doubling to 6 h), 200 clears, spaced requests, clock rotation")
+
+# v2.69.2 (Codex W6): a good page then a 503 does NOT clear the strikes, and a
+# challenge with a non-429 status is still a refusal.
+a._WD_COOLDOWN.clear()
+a._WD_COOLDOWN[host] = {"until": 0.0, "strikes": 1}
+asyncio.run(a.fetch_workday(Refusing([200, 503]), company, 1, ["Data Analyst", "BI Analyst"]))
+assert a._WD_COOLDOWN.get(host, {}).get("strikes") == 1, a._WD_COOLDOWN.get(host)
+class Ch403(FakeClient):
+    def __init__(self):
+        super().__init__(); self.stats = __import__("collections").Counter()
+    async def post(self, url, json):
+        self.calls.append(json)
+        r = FakeResp({}); r.status_code = 403; r.headers = {"cf-mitigated": "challenge"}
+        return r
+c403 = Ch403()
+asyncio.run(a.fetch_workday(c403, company, 1, ["Data Analyst"]))
+assert c403.stats["wd_challenge"] == 1 and a._wd_resting(host), c403.stats
+a._WD_COOLDOWN.clear()
+print("OK: strikes clear only on a fully clean visit; a 403 challenge is a refusal")

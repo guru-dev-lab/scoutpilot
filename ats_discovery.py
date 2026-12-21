@@ -1063,6 +1063,17 @@ async def discover_new_ats_companies() -> dict:
             f"unique_candidates={len(candidates)} known={stats['already_known']}"
         )
 
+        # v2.69.2 (Codex W6): during the Workday pace trial Harvest sends no
+        # Workday probes (they bypass the shared limiter and tenant rests).
+        # Filtered BEFORE verification, so a deferred candidate is never cached
+        # as a failed name probe.
+        from ats_scraper import WORKDAY_TRIAL_QUIET
+        if WORKDAY_TRIAL_QUIET:
+            _wd_keys = [k for k, c in candidates.items() if c.get("ats") == "workday"]
+            for k in _wd_keys:
+                del candidates[k]
+            stats["workday_deferred"] = len(_wd_keys)
+
         # ── Verification ──
         # Two clients on purpose. Greenhouse/Lever/Ashby/SmartRecruiters are
         # open APIs and tolerate parallel probing. Workable/Recruitee/Breezy sit

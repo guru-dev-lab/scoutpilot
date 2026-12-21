@@ -210,6 +210,10 @@ _HOST_LIMITS = {
 _HOST_LIMIT_SUFFIX = {".recruitee.com": "recruitee.com",
                       ".myworkdayjobs.com": "myworkdayjobs.com"}
 WORKDAY_LIMIT_HOST = "myworkdayjobs.com"
+# v2.69.0 trial: the paced sweep is the ONLY Workday traffic. Workday-Discovery,
+# Workday-Seed (main.py) and Harvest's Workday verification (ats_discovery)
+# stay off while this is True: they bypass the shared limiter and tenant rests.
+WORKDAY_TRIAL_QUIET = True
 RATE_STEP_DOWN = 0.75
 RATE_STEP_UP = 1.0
 RATE_STEP_SECONDS = 600.0
@@ -308,7 +312,9 @@ class BoardClient(httpx.AsyncClient):
             if lim is not None:
                 lim.release()
         self._observe_response(resp)
-        challenge = (resp.headers.get("cf-mitigated") or "").strip().lower() == "challenge"
+        # v2.69.2 (Codex W6): Workday only; other hosts keep their 2.68 handling.
+        challenge = (lim is not None and lim.host == WORKDAY_LIMIT_HOST
+                     and (resp.headers.get("cf-mitigated") or "").strip().lower() == "challenge")
         if resp.status_code == 429 and lim is not None and challenge:
             # v2.69.1: a Cloudflare challenge is about that one site, not our
             # pace. Measured 21 Dec 21:27-21:41 UTC: all 41 Workday refusals were
@@ -1158,7 +1164,7 @@ async def fetch_workday(
         if stats is not None:
             stats["wd_resting"] += 1
         return []
-    state = {"sent": 0, "refused": False, "ok": 0}
+    state = {"sent": 0, "refused": False, "ok": 0, "bad": False}
 
     async def _page(q: str, offset: int):
         """One list page. (rows, title hits), or None when the query stops."""
@@ -1169,9 +1175,10 @@ async def fetch_workday(
             list_url,
             json={"appliedFacets": {}, "limit": 20, "offset": offset, "searchText": q},
         )
-        if resp.status_code == 429:
-            hdrs = getattr(resp, "headers", None) or {}
-            cf = (hdrs.get("cf-mitigated") or "").strip().lower()
+        hdrs = getattr(resp, "headers", None) or {}
+        cf = (hdrs.get("cf-mitigated") or "").strip().lower()
+        # v2.69.2 (Codex W6): a challenge is a refusal whatever its status code.
+        if resp.status_code == 429 or cf == "challenge":
             ra = _wd_retry_after(resp)
             rest = _wd_refused(wd_host, ra, challenge=(cf == "challenge"))
             if stats is not None:
@@ -1188,6 +1195,7 @@ async def fetch_workday(
         if resp.status_code != 200:
             if offset == 0:
                 logger.warning(f"[Workday:{slug}] HTTP {resp.status_code} q={q!r}")
+            state["bad"] = True   # v2.69.2: a 403/503 visit is not a clean one
             return None
         state["ok"] += 1
         batch = resp.json().get("jobPostings", []) or []
@@ -1225,7 +1233,8 @@ async def fetch_workday(
                         break
                 if state["refused"] or time.monotonic() >= _WD_SWEEP["expand_until"]:
                     break
-        if state["ok"] and not state["refused"]:
+        # Strikes clear only when every page we asked for came back 200 (Codex W6).
+        if state["ok"] and not state["refused"] and not state["bad"]:
             _wd_answered(wd_host)
     except Exception as e:
         logger.warning(f"[Workday:{slug}] fetch error: {e}")

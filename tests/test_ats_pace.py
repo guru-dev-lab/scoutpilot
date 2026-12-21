@@ -99,3 +99,18 @@ wa.paused_until, wa.rate = 0.0, 2.0
 st7 = asyncio.run(go7())
 assert st7["429_challenge"] == 1 and wa.paused_until == 0.0 and wa.rate == 2.0, (st7, wa.paused_until, wa.rate)
 print("OK: a challenge does not pause the shared Workday pace")
+
+# 8. v2.69.2 (Codex W6): the challenge exemption is Workday-only; a challenged
+# Workable board still pauses Workable's own limiter as before.
+def wkch(req):
+    return httpx.Response(429, headers={"cf-mitigated": "challenge"})
+async def go8():
+    async with a.BoardClient(transport=httpx.MockTransport(wkch)) as c:
+        await c.get("https://apply.workable.com/api/v1/widget/accounts/acme")
+        return c.stats
+wl = a._limiter_for("https://apply.workable.com/api/v1/widget/accounts/acme")
+wl.paused_until = 0.0
+st8 = asyncio.run(go8())
+assert st8["429_challenge"] == 0 and wl.paused_until > 0, (st8, wl.paused_until)
+wl.paused_until = 0.0
+print("OK: challenge exemption applies to Workday only")
