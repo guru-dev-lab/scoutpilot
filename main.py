@@ -29,9 +29,10 @@ _AI_BAND_HIGH = 75
 # site and i dont like that.. its like easy apply".
 SIGNUP_WALL_SOURCES = ("himalayas", "himalayas_rss", "jobicy", "jobicy_rss")
 
-BUILD_VERSION = "2.67.2"
+BUILD_VERSION = "2.67.3"
 BUILD_DATE = "2026-12-18"
 RECENT_CHANGES = [
+    {"version": "2.67.3", "date": "2026-12-21", "status": "active", "change": "Test route only: the read-only http-probe may now reach Eightfold careers sites (eightfold.ai, jobs.nvidia.com), so we can check from Railway whether HP and NVIDIA, which also post on Workday, answer our server there. No scraping change."},
     {"version": "2.67.2", "date": "2026-12-18", "status": "active", "change": "LinkedIn learns its own pace. Measured live: a pass at 18:28 UTC answered (8 new jobs), the next one 10 minutes later was refused on its first request, so 10 minutes is not safe from our server every time. The gap between passes now starts at 10 minutes, doubles after each refusal (20, 40, at most 60), and shrinks by a quarter after 3 clean passes in a row, settling at the fastest pace LinkedIn accepts. Codex review of 2.67.1: a group of titles never searched reads back a full hour, never just to another group's last search; and when the pages are full the titles keep their old start point so the next pass reads the same gap again. Codex also added a per-source remote freshness breakdown (found within 15 minutes, over 2 hours)."},
     {"version": "2.67.1", "date": "2026-12-18", "status": "active", "change": "Codex review of 2.67.0. (1) LinkedIn's requested wait (Retry-After) is read whether sent as seconds or as a date, on searches and job pages alike, and honoured in full even past our own 6-hour cap. (2) With more titles than one search holds, each title keeps its own last good search, so a rotating group reads back to its own last turn. (3) When every page the budget allows comes back full of new jobs, the pass logs that some new jobs may be beyond the budget, instead of claiming full coverage. Codex research the same evening: third-party guides (not LinkedIn) describe OR, quoted titles and newest-first on the guest search; no published per-address limit exists, so we keep measuring our own."},
     {"version": "2.67.0", "date": "2026-12-18", "status": "active", "change": "LinkedIn long-term plan, owner's rule: only NEW jobs matter (older ones are dropped anyway). One search for every profile title at once (\"A\" OR \"B\" ...), remote, US, newest first, every 10 minutes, about 6 requests an hour instead of a burst of per-title searches that LinkedIn refused after 2 to 7 requests. The search reads back over the time since the last good pass (15 minutes normally, the whole gap after a rest, at most a day). Page 2 only when page 1 was full and still had new jobs. A job page is checked (employer apply link or Easy Apply) only for jobs scoring 70+, one per pass, and only when the search took one request. A slow-down from LinkedIn rests it at least as long as LinkedIn asks. Codex reviewed the plan and shaped the paging and gap rules; redirects to unknown pages no longer hide a job."},
@@ -3240,7 +3241,8 @@ async def api_http_probe(url: str = Query(...), method: str = Query("GET"),
     allowed = ("workable.com", "dayforcehcm.com", "paylocity.com", "successfactors.com",
                "taleo.net", "applytojob.com", "jazzhr.com", "teamtailor.com",
                "pinpointhq.com", "paycomonline.net", "bamboohr.com", "myworkdayjobs.com",
-               "governmentjobs.com", "avature.net", "builtin.com", "linkedin.com")
+               "governmentjobs.com", "avature.net", "builtin.com", "linkedin.com",
+               "eightfold.ai", "jobs.nvidia.com")   # 2.67.3: Codex's Eightfold lead
     if url[:8] != "https://" or not any(host == a or host.endswith("." + a) for a in allowed):
         return JSONResponse({"error": "host not allowed"}, status_code=400)
     async with httpx.AsyncClient(timeout=20, cookies=no_cookie_jar(), follow_redirects=True,
