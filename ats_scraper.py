@@ -392,7 +392,11 @@ WORKDAY_PAGES_PER_QUERY = 5
 # (90 min, doubling to 6 h, cleared by a 200) so the block can expire.
 WORKDAY_GAP_SECONDS = 1.0
 WORKDAY_COOLDOWN_FIRST = 90 * 60.0
-WORKDAY_COOLDOWN_MAX = 6 * 3600.0
+# v2.69.3 (Codex W7-1): cap 6 h -> 24 h. Railway 22 Dec: 424 of 500 challenges
+# came on a tenant's FIRST request of the visit and 457 of 500 were at strike 4+,
+# so chronic tenants were asked again every 6 h only to be challenged again.
+# Doubling is kept: strike 4 = 6 h, 5 = 12 h, 6+ = 24 h; a clean visit resets.
+WORKDAY_COOLDOWN_MAX = 24 * 3600.0
 _WD_COOLDOWN: dict = {}   # tenant host -> {"until": monotonic, "strikes": int}
 import rest_store as _rest_store
 _WD_COOLDOWN.update(_rest_store.load("workday"))   # v2.66.0: survives restarts
@@ -1186,7 +1190,8 @@ async def fetch_workday(
                 if cf == "challenge":
                     stats["wd_challenge"] += 1
             logger.warning(
-                f"[Workday:{slug}] HTTP 429 q={q!r} offset={offset} n={state['sent']} "
+                # v2.69.3 (Codex W7-3): the real status, not always "429".
+                f"[Workday:{slug}] HTTP {resp.status_code} refused q={q!r} offset={offset} n={state['sent']} "
                 f"cf={cf or '-'} ct={(hdrs.get('content-type') or '-').split(';')[0]} "
                 f"ra={(hdrs.get('retry-after') or '-')}: "
                 + (f"resting {rest / 60:.0f} min" if rest > 0 else "first refusal, recheck next visit"))

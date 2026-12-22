@@ -94,7 +94,18 @@ assert a._WD_COOLDOWN[host]["until"] - time.monotonic() > 2 * a.WORKDAY_COOLDOWN
 for _ in range(6):
     a._WD_COOLDOWN[host]["until"] = 0
     asyncio.run(a.fetch_workday(Refusing([429]), company, 1, ["Data Analyst"]))
-assert a._WD_COOLDOWN[host]["until"] - time.monotonic() <= a.WORKDAY_COOLDOWN_MAX + 1, "rest capped at 6 h"
+assert a._WD_COOLDOWN[host]["until"] - time.monotonic() <= a.WORKDAY_COOLDOWN_MAX + 1, "rest capped"
+# v2.69.3 (Codex W7-1): ladder 90 min, 90 min, 3 h, 6 h, 12 h, then 24 h cap.
+assert a.WORKDAY_COOLDOWN_MAX == 24 * 3600
+_ladder = []
+for s in range(1, 9):
+    a._WD_COOLDOWN["ladder.example"] = {"until": 0.0, "strikes": s - 1}
+    _ladder.append(round(a._wd_refused("ladder.example", challenge=True) / 3600, 2))
+assert _ladder == [1.5, 1.5, 3.0, 6.0, 12.0, 24.0, 24.0, 24.0], _ladder
+# A server-asked wait still wins over the ladder (up to 7 days).
+a._WD_COOLDOWN["ladder.example"] = {"until": 0.0, "strikes": 0}
+assert a._wd_refused("ladder.example", retry_after=3 * 86400, challenge=True) == 3 * 86400
+a._WD_COOLDOWN.pop("ladder.example", None)
 # a good first page followed by a refusal does NOT clear the strikes (Codex)
 a._WD_COOLDOWN[host]["until"] = 0
 k = a._WD_COOLDOWN[host]["strikes"]
