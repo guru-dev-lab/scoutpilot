@@ -457,13 +457,66 @@ def _wd_refused(host: str, retry_after: float = 0.0, challenge: bool = False) ->
         rest = min(WORKDAY_COOLDOWN_MAX, WORKDAY_COOLDOWN_FIRST * (2 ** max(0, st["strikes"] - 2)))
     rest = max(rest, min(retry_after, WORKDAY_RETRY_AFTER_MAX))
     st["until"] = time.monotonic() + rest if rest > 0 else 0.0
+    _WD_GOOD.pop(host, None)   # v2.70.0: a refused tenant is no longer "answering"
     return rest
 
 
 def _wd_answered(host: str):
     """Called once a visit has finished with no refusal: clears the strikes.
-    A good first page followed by a refusal does not count (Codex, 21 Dec)."""
+    A good first page followed by a refusal does not count (Codex, 21 Dec).
+    v2.70.0: also marks the tenant as answering for the next 24 h."""
     _WD_COOLDOWN.pop(host, None)
+    _WD_GOOD[host] = {"until": time.monotonic() + WORKDAY_GOOD_SECONDS}
+
+
+# v2.70.0 (Codex W7-2) half-hour pilot. Railway 22 Dec: only ~350 of 2,212
+# tenants answer per hour and a sweep uses 200-330 s of its 900 s slot. Tenants
+# that answered cleanly in the last 24 h AND fall in the pilot half (fixed hash)
+# get an extra quick visit 30 min after their hourly one: page 0 of the primary
+# titles only, same shared 2/s limiter. The other half is the hourly control.
+# Gate: if more than 10% of quick visits are refused over 4 sweeps, the pilot
+# turns itself off until the next deploy.
+WORKDAY_GOOD_SECONDS = 24 * 3600.0
+WORKDAY_QUICK_GATE = 0.10
+WORKDAY_QUICK_GATE_SWEEPS = 4
+_WD_QUICK = {"on": True, "hist": []}   # hist: [(attempted, refused)] per sweep
+_WD_GOOD: dict = {}   # tenant host -> {"until": monotonic}: answering until then
+_WD_GOOD.update(_rest_store.load("workday_good"))
+
+
+def _wd_host_of(c: dict) -> str:
+    """The tenant host fetch_workday will call, from the roster entry."""
+    base = c.get("workday_url") or ""
+    if not base and c.get("tenant") and c.get("wd") and c.get("site"):
+        base = f"https://{c['tenant']}.{c['wd']}.myworkdayjobs.com/wday/cxs/{c['tenant']}/{c['site']}"
+    try:
+        return httpx.URL(base.rstrip("/") + "/jobs").host if base else ""
+    except Exception:
+        return ""
+
+
+def _wd_pilot(host: str) -> bool:
+    """Fixed half of the tenants (same answer on every boot)."""
+    return int(_hashlib.sha256(host.encode()).hexdigest()[:8], 16) % 2 == 0
+
+
+def _wd_hot(host: str) -> bool:
+    st = _WD_GOOD.get(host)
+    return bool(host) and bool(st) and time.monotonic() < st["until"] and not _wd_resting(host)
+
+
+def _wd_quick_gate(attempted: int, refused: int) -> None:
+    """After each Workday sweep: stop the pilot if quick visits draw refusals."""
+    if not attempted:
+        return
+    h = _WD_QUICK["hist"]
+    h.append((attempted, refused))
+    del h[:-WORKDAY_QUICK_GATE_SWEEPS]
+    tot_a, tot_r = sum(x for x, _ in h), sum(y for _, y in h)
+    if _WD_QUICK["on"] and len(h) >= WORKDAY_QUICK_GATE_SWEEPS and tot_r > WORKDAY_QUICK_GATE * tot_a:
+        _WD_QUICK["on"] = False
+        logger.warning(f"[workday] half-hour pilot STOPPED: {tot_r} of {tot_a} quick visits "
+                       f"refused over {len(h)} sweeps (gate {WORKDAY_QUICK_GATE:.0%})")
 
 # Per-platform overrides. Workable/Recruitee/Breezy sit behind Cloudflare and
 # rate-limit far more aggressively than the open Greenhouse/Lever/Ashby APIs —
@@ -737,7 +790,17 @@ def get_rotation_slice(companies: list[dict], cycle_number: int, platform: str) 
         slot = last + 1
     _LAST_SLOT[platform] = slot
     bucket_idx = slot % buckets
-    return [c for i, c in enumerate(platform_companies) if i % buckets == bucket_idx]
+    due = [c for i, c in enumerate(platform_companies) if i % buckets == bucket_idx]
+    if platform == "workday" and _WD_QUICK["on"] and buckets >= 2:
+        # v2.70.0 pilot: the answering pilot-half of the bucket that is half an
+        # hour away gets a quick visit now, after the hourly ones.
+        half = (bucket_idx + buckets // 2) % buckets
+        for i, c in enumerate(platform_companies):
+            if i % buckets == half:
+                h = _wd_host_of(c)
+                if _wd_pilot(h) and _wd_hot(h):
+                    due.append(dict(c, _wd_quick=True))
+    return due
 
 
 _LAST_SLOT: dict = {}
@@ -1168,6 +1231,13 @@ async def fetch_workday(
         if stats is not None:
             stats["wd_resting"] += 1
         return []
+    quick = bool(company.get("_wd_quick"))
+    # v2.70.0: which group a hot tenant's hourly visit belongs to, for the
+    # pilot-vs-control comparison of new jobs.
+    group = ("quick" if quick else
+             ("pilot" if _wd_pilot(wd_host) else "control") if _wd_hot(wd_host) else "")
+    if quick and stats is not None:
+        stats["wd_quick"] += 1
     state = {"sent": 0, "refused": False, "ok": 0, "bad": False}
 
     async def _page(q: str, offset: int):
@@ -1189,6 +1259,8 @@ async def fetch_workday(
                 stats["wd_rested" if rest > 0 else "wd_skipped_once"] += 1
                 if cf == "challenge":
                     stats["wd_challenge"] += 1
+                if quick:
+                    stats["wd_quick_refused"] += 1
             logger.warning(
                 # v2.69.3 (Codex W7-3): the real status, not always "429".
                 f"[Workday:{slug}] HTTP {resp.status_code} refused q={q!r} offset={offset} n={state['sent']} "
@@ -1223,7 +1295,7 @@ async def fetch_workday(
             # Relevance-ranked: a full page with matching titles may go on.
             if r and r[0] >= 20 and r[1] > 0:
                 deep.append(q)
-        if not state["refused"]:
+        if not state["refused"] and not quick:   # v2.70.0: quick = page 0 only
             for q in deep + extras:
                 start = 20 if q in deep else 0
                 for offset in range(start, WORKDAY_PAGES_PER_QUERY * 20, 20):
@@ -1312,7 +1384,10 @@ async def fetch_workday(
             continue
 
     if inserted:
-        logger.info(f"[Workday:{slug}] +{len(inserted)} new jobs ({len(postings_raw)} remote postings on board)")
+        logger.info(f"[Workday:{slug}] +{len(inserted)} new jobs ({len(postings_raw)} remote postings on board)"
+                    + (" [quick]" if quick else ""))
+        if group and stats is not None:
+            stats[f"wd_new_{group}"] += len(inserted)
     return inserted
 
 
@@ -1933,6 +2008,8 @@ async def _fetch_platform(
         _platform_breaker(platform, client.stats, len(companies))
         if platform == "workday":
             _rest_store.save("workday", _WD_COOLDOWN)
+            _rest_store.save("workday_good", _WD_GOOD)
+            _wd_quick_gate(client.stats.get("wd_quick", 0), client.stats.get("wd_quick_refused", 0))
         if platform == "greenhouse":
             roster = "\n".join(str(c.get("slug", "")) for c in companies)
             _gl = _HOST_LIMITERS.get("boards-api.greenhouse.io")
